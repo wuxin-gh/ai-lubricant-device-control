@@ -338,11 +338,18 @@ func (c *DeviceKitClient) OpenURL(ctx context.Context, url string) error {
 }
 
 func (c *DeviceKitClient) Screenshot(ctx context.Context) ([]byte, error) {
-	var b64 string
-	if err := c.rpc(ctx, dkScreenshot, map[string]any{}, &b64); err != nil {
+	// The runner requires an explicit format (observed 2026-11-19: params={}
+	// is rejected with "Invalid parameters: parameters missing") and replies
+	// with an OBJECT {"format":"png","data":"data:image/png;base64,..."} — not
+	// a bare base64 string, so decode into the envelope first.
+	var reply struct {
+		Format string `json:"format"`
+		Data   string `json:"data"`
+	}
+	if err := c.rpc(ctx, dkScreenshot, map[string]any{"format": "png"}, &reply); err != nil {
 		return nil, err
 	}
-	return decodeBase64PNG(b64)
+	return decodeBase64PNG(reply.Data)
 }
 
 func (c *DeviceKitClient) Source(ctx context.Context) (*screen.MultiWindowResult, error) {
@@ -414,6 +421,10 @@ func (c *DeviceKitClient) probeScreenInfo(ctx context.Context) {
 		Scale       float64 `json:"scale"`
 		PixelRatio  float64 `json:"pixelRatio"`
 		Orientation string  `json:"orientation"`
+		ScreenSize  struct {
+			Width  int `json:"width"`
+			Height int `json:"height"`
+		} `json:"screenSize"`
 	}
 	if err := c.rpc(ctx, dkInfo, map[string]any{}, &info); err != nil {
 		return
@@ -432,11 +443,22 @@ func (c *DeviceKitClient) probeScreenInfo(ctx context.Context) {
 	if c.scale <= 0 {
 		c.scale = 2
 	}
-	if info.Width > 0 {
+	// device.info on iOS reports the point resolution nested under
+	// screenSize (observed: {"scale":3,"screenSize":{"width":390,"height":844}}).
+	// Older DeviceKit builds flattened width/height at the top level; honor both.
+	width := info.ScreenSize.Width
+	height := info.ScreenSize.Height
+	if width <= 0 {
+		width = info.Width
+	}
+	if height <= 0 {
+		height = info.Height
+	}
+	if width > 0 {
 		// device.info reports points; the wire spec (§1, §8.1) wants physical
 		// pixels and the tree bounds are already scaled, so scale here too.
-		c.info.Width = info.Width * c.scale
-		c.info.Height = info.Height * c.scale
+		c.info.Width = width * c.scale
+		c.info.Height = height * c.scale
 	}
 	switch {
 	case c.scale == 2:

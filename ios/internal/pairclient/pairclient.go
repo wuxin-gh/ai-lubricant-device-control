@@ -47,15 +47,22 @@ type Client struct {
 	HTTP *http.Client
 }
 
-// New returns a client with a 30s timeout.
+// New returns a client with a 10s timeout. The redeem is a single LAN call on
+// the healthy path (milliseconds); 10s bounds a hung path fast enough that a
+// failed claim lands its last_error in the inventory report while the user is
+// still looking at the device card — 30s only ever produced a dead wait.
 func New() *Client {
 	return &Client{
-		HTTP: &http.Client{Timeout: 30 * time.Second},
+		HTTP: &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
-// Pair POSTs the code to {base}/pair, trying the user's base as-is first and
-// the /mcp/device-control prefix as a fallback (so a bare host still works).
+// Pair POSTs the code to {base}/pair, trying the base as-is first and the
+// /mcp/device-control prefix as a fallback (so a bare host still works).
+// The base is the caller's own dial address — the node redeems against the
+// server it is already connected to, never against an address the server
+// announced about itself (that address is the server's network view and may
+// be unroutable from the node).
 // The code is normalized locally to match the server's NormalizeCode.
 func (c *Client) Pair(base, rawCode string) (Result, error) {
 	code := NormalizeCode(rawCode)
@@ -63,7 +70,10 @@ func (c *Client) Pair(base, rawCode string) (Result, error) {
 		return Result{}, errors.New("empty pairing code")
 	}
 
-	baseClean := strings.TrimRight(base, "/")
+	baseClean := strings.TrimRight(strings.TrimSpace(base), "/")
+	if baseClean == "" {
+		return Result{}, errors.New("pairing requires a server address; node has none configured")
+	}
 	candidates := []string{
 		baseClean + "/pair",
 		baseClean + "/mcp/device-control/pair",
@@ -87,7 +97,7 @@ func (c *Client) Pair(base, rawCode string) (Result, error) {
 			lastErr = err
 			continue
 		}
-		// Probe-effective base: idx 0 succeeded with the user's base, idx 1
+		// Probe-effective base: idx 0 succeeded with the base as given, idx 1
 		// succeeded only after adding the prefix.
 		effective := baseClean
 		if idx == 1 {

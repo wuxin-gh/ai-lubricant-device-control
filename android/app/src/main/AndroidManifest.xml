@@ -6,6 +6,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- 扫码配对：zxing-android-embedded 的 CaptureActivity 用摄像头取景解码
+         （运行时权限由该 Activity 自己申请）。没有摄像头的设备仍可手动输入地址+配对码。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
     <!-- Foreground service: keeps the WS connection alive while the screen is off
          (Doze would otherwise freeze the process and stall heartbeats → 4010).
          specialUse is the Android 14+ type for "none of the concrete types fit";
@@ -40,6 +44,20 @@
          launching the app. BOOT_COMPLETED is a protected broadcast and is on the
          allowlist for starting a foreground service from the background. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Keep-awake switch (MainActivity): a SCREEN_BRIGHT_WAKE_LOCK held by the
+         foreground service keeps the screen on while the app lives — screen-off
+         kills a11y injection, so a device farm wants this on. Normal permission,
+         no user interaction required. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- 无线调试开关守护（AdbWifiSettingGuard）：自连 adb 通道打通后经 pm grant
+         一次性授予（development 保护级别，adb 可授），之后 App 可把被系统关掉的
+         Settings.Global.adb_wifi_enabled 写回 1，重启/网络确认后自动恢复 mDNS 兜底
+         路径。只写这一个键，不读配对码/密钥。 -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
 
     <application
         android:name=".ControlApplication"
@@ -79,6 +97,14 @@
             </intent-filter>
         </activity>
 
+        <!-- 扫码界面（zxing-android-embedded）。库清单已声明 CaptureActivity（主题/
+             权限都在库里），这里只覆盖屏幕方向：库默认 sensorLandscape，扫码时跟着
+             手机姿态走更自然（配合 ScanOptions.setOrientationLocked(false)）。 -->
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="fullSensor"
+            tools:replace="android:screenOrientation" />
+
         <!-- The accessibility service lives in core/ (vendored from ARC-MCP), so the
              manifest must name it by its fully-qualified class. The system binds it
              with the BIND_ACCESSIBILITY_SERVICE permission. -->
@@ -97,10 +123,16 @@
 
         <!-- The persistent connection runs as a foreground service so it survives
              screen-off and Doze. specialUse + the subtype property is the Android 14
-             requirement; the subtype text explains the purpose to reviewers/users. -->
+             requirement; the subtype text explains the purpose to reviewers/users.
+             exported="true": the node drives this device over adb with
+             `am start-foreground-service -a ...PAIR` plus url/code string extras
+             (or -a ...CONNECT) to hand it a pairing code / reconnect command
+             WITHOUT launching the UI Activity. The APK only runs on node-managed,
+             single-tenant device-control hardware, and PAIR still requires a valid
+             server-issued one-time code, so exposing the service is acceptable. -->
         <service
             android:name=".ControlForegroundService"
-            android:exported="false"
+            android:exported="true"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

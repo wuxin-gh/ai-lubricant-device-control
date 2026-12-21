@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"net/http/httptest"
+	"strings"
 
 	"device-control/ios/internal/wda"
 )
@@ -266,3 +267,33 @@ func newStubMux(t *testing.T, session string) http.Handler {
 }
 
 var _ = errors.New // keep errors import used if unused later
+
+// runnerErrSession: a fakeSession whose runner goroutine "failed" — exercises
+// the waitForReady runnerErr branch (real launch cause instead of health
+// timeout).
+type runnerErrSession struct {
+	fakeSession
+	errCh chan error
+}
+
+func (f *runnerErrSession) RunnerErr() <-chan error { return f.errCh }
+
+func TestWaitForReadySurfacesRunnerError(t *testing.T) {
+	// Dead health port (Status always fails) + runner that dies with the REAL
+	// cause right away: waitForReady must return that cause, not the timeout.
+	sess := &runnerErrSession{fakeSession: fakeSession{hostPort: 1}, errCh: make(chan error, 1)}
+	sess.errCh <- errors.New("Failed to launch test runner: UI Automation is not enabled")
+
+	// Real DeviceKit client pointed at the dead port — no stub interface noise.
+	l := New(Options{RunnerDriver: "devicekit", HTTPTimeout: 300 * time.Millisecond})
+	err := waitForReady(context.Background(), l.newRunnerClient(sess), 1200*time.Millisecond, sess)
+	if err == nil {
+		t.Fatal("waitForReady should fail")
+	}
+	if !strings.Contains(err.Error(), "UI Automation is not enabled") {
+		t.Fatalf("waitForReady must surface the runner error, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("runner error should preempt the health timeout, got: %v", err)
+	}
+}

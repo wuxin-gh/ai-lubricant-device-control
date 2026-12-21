@@ -118,9 +118,18 @@ func getScreenState(c wda.Client, f *screen.CompactTreeFormatter) handler {
 		}
 		cursor, _ := argString(args, "cursor")
 
-		res, err := c.Source(ctx)
-		if err != nil {
-			return nil, err
+		// The UI tree is OPTIONAL for this command: simulators have no Source
+		// (no WDA runner — see SimulatorLink), and a screenshot-only caller must
+		// still work. Source failing with ErrUnsupported downgrades to an empty
+		// tree; any other error still fails the read.
+		res, srcErr := c.Source(ctx)
+		treeUnavailable := false
+		if srcErr != nil {
+			if !errors.Is(srcErr, wda.ErrUnsupported) {
+				return nil, srcErr
+			}
+			treeUnavailable = true
+			res = &screen.MultiWindowResult{}
 		}
 		info, scale, err := c.ScreenInfo(ctx)
 		if err != nil {
@@ -139,7 +148,9 @@ func getScreenState(c wda.Client, f *screen.CompactTreeFormatter) handler {
 				"cursor pagination not retained; re-read without a cursor")
 		}
 		totalKept := f.CountKeptNodes(res)
-		if totalKept > screen.PageSize {
+		if treeUnavailable {
+			tsv = ""
+		} else if totalKept > screen.PageSize {
 			// Paginate: page 1 only this call; further pages via cursor would
 			// need a snapshot store. For v0 the max_nodes truncation is the
 			// simpler path — but to keep the tree bounded we render page 1 and
@@ -160,6 +171,11 @@ func getScreenState(c wda.Client, f *screen.CompactTreeFormatter) handler {
 				"orientation": info.Orientation,
 			},
 			"tree": tsv,
+		}
+		if treeUnavailable {
+			// Tell callers why the tree is empty so a text-based consumer can
+			// degrade gracefully instead of assuming the screen is blank.
+			out["tree_note"] = "ui tree unavailable on this backend (simulator): screenshot only"
 		}
 		if hasCursor && nextCursor != "" {
 			out["next_cursor"] = nextCursor

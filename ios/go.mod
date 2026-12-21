@@ -13,14 +13,15 @@ go 1.26.0
 require (
 	github.com/coder/websocket v1.8.15
 	github.com/danielpaulus/go-ios v1.3.2
+	github.com/google/uuid v1.1.2
 	golang.org/x/image v0.45.0
+	howett.net/plist v1.0.1
 )
 
 require (
 	github.com/Masterminds/semver v1.5.0 // indirect
 	github.com/cenkalti/backoff v2.2.1+incompatible // indirect
 	github.com/google/btree v1.1.2 // indirect
-	github.com/google/uuid v1.1.2 // indirect
 	github.com/grandcat/zeroconf v1.0.0 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/miekg/dns v1.1.57 // indirect
@@ -42,6 +43,7 @@ require (
 	golang.org/x/tools v0.48.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	gvisor.dev/gvisor v0.0.0-20240405191320-0878b34101b5 // indirect
-	howett.net/plist v1.0.1 // indirect
 	software.sslmate.com/src/go-pkcs12 v0.7.2 // indirect
 )
+
+replace github.com/danielpaulus/go-ios => ../../nodes/third_party/go-ios

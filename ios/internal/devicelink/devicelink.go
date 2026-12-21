@@ -24,6 +24,7 @@ package devicelink
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -37,7 +38,10 @@ import (
 type Options struct {
 	// UDID selects the device; if empty, the first available is used.
 	UDID string
-	// Transport is "usb" (default) or "network".
+	// Transport is "usb" (default) or "network" for a real iPhone, or
+	// "simulator" for a CoreSimulator instance driven via `xcrun simctl`
+	// (SimulatorLink — no go-ios, no runner, no port forward; touch injection
+	// and the UI tree stay unsupported until a WDA-on-simulator path lands).
 	Transport string
 	// RunnerBundleID is the automation runner's bundle id (signed build):
 	// DeviceKit (com.deviceboxhq.goios.devicekit.runner) or, in "wda" driver
@@ -51,6 +55,14 @@ type Options struct {
 	// RunnerDriver selects the control backend: "" / "devicekit" (default,
 	// JSON-RPC on the forwarded 12004) or "wda" (legacy W3C WebDriver).
 	RunnerDriver string
+	// SimulatorWDAURL is where SimulatorLink downloads the prebuilt simulator
+	// WDA runner zip from when it is not already installed (Appium's official
+	// prebuilt WebDriverAgentRunner build, mirrored on the node's own control
+	// server). Empty = simctl-only backend (touch/UI-tree stay unsupported).
+	SimulatorWDAURL string
+	// SimulatorWDASHA256 pins the zip (hex). Fetch refuses a mismatched
+	// download, mirroring the real-device artifact gate.
+	SimulatorWDASHA256 string
 	// RunnerPort pins the host-side forwarded port. 0 (recommended) allocates a
 	// free port, so N iPhones on one host never collide. The device-side port
 	// is fixed by the runner (DeviceKit listens on 12004).
@@ -99,6 +111,42 @@ type runnerClient interface {
 	Session() string
 }
 
+// DeviceLink is the transport-neutral device link: the lifecycle bits a host
+// drives (Start/Close/HostPort) plus the full wda.Client surface the command
+// handlers consume. *Link (real iPhone over go-ios) and *SimulatorLink
+// (CoreSimulator via simctl) both satisfy it, so commands/dispatcher need zero
+// changes to serve either.
+type DeviceLink interface {
+	// Start connects/boots the device and prepares the control channel.
+	Start(ctx context.Context) error
+	// Close tears down what Start opened. Idempotent. For a simulator this
+	// does NOT shut the device down (the scene is preserved).
+	Close() error
+	// HostPort returns the localhost port the runner answers on, or 0 when
+	// there is no forwarded HTTP endpoint (simulators have none). The MJPEG
+	// stream forwarder builds /mjpeg endpoints from it; 0 means "no stream".
+	HostPort() int
+	wda.Client
+}
+
+// NewLink is the transport router: Transport "simulator" yields a
+// SimulatorLink (simctl-driven CoreSimulator); every other value keeps the
+// real-device path byte-for-byte unchanged. Callers that only ever drive a
+// real iPhone can keep using New directly.
+func NewLink(opts Options) DeviceLink {
+	if opts.Transport == "simulator" {
+		link := NewSimulatorLink(opts.UDID, "", nil)
+		if opts.SimulatorWDAURL != "" {
+			link.SetWDARunnerDownload(opts.SimulatorWDAURL, opts.SimulatorWDASHA256)
+		}
+		if opts.WDABundleID != "" {
+			link.SetWDARunner("", opts.WDABundleID)
+		}
+		return link
+	}
+	return New(opts)
+}
+
 // Link is a wda.Client backed by a real iPhone over go-ios.
 type Link struct {
 	opts   Options
@@ -128,6 +176,17 @@ func New(opts Options) *Link {
 // link is ready to serve wda.Client calls; on any failure everything started
 // so far is torn down before returning, so a caller may retry Start on a
 // fresh Link without leaking a runner or a listening port.
+// HostPort returns the localhost port the runner answers on, or 0 when no
+// session is live. The MJPEG stream forwarder builds /mjpeg endpoints from it.
+func (l *Link) HostPort() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.session == nil {
+		return 0
+	}
+	return l.session.HostPort()
+}
+
 func (l *Link) Start(ctx context.Context) error {
 	if l.opts.WDABundleID == "" || l.opts.XCTestConfig == "" {
 		return fmt.Errorf("devicelink start: RunnerBundleID and XCTestConfig are required (see README)")
@@ -142,7 +201,7 @@ func (l *Link) Start(ctx context.Context) error {
 	l.mu.Unlock()
 
 	client := l.newRunnerClient(sess)
-	if err := waitForReady(ctx, client, l.opts.ReadyTimeout); err != nil {
+	if err := waitForReady(ctx, client, l.opts.ReadyTimeout, sess); err != nil {
 		log := sess.RunnerLog()
 		_ = l.teardown()
 		if log != "" {
@@ -359,12 +418,28 @@ func (l *Link) OpenURL(ctx context.Context, url string) error {
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
+// runnerErrorSource is implemented by a deviceSession whose runner goroutine can
+// fail AFTER Start() has returned (testmanagerd refusing the launch, the device
+// being locked, UI automation not enabled, the runner app crashing…). Without
+// this, waitForReady only sees a reset health port and reports a generic
+// "timed out" — the real launch error sits unread in the session's error
+// channel. Selecting on it lets the caller surface WHY the runner never came up.
+type runnerErrorSource interface {
+	RunnerErr() <-chan error
+}
+
 // waitForReady polls the runner's health endpoint until it answers or the
 // budget expires. A freshly launched XCTest runner takes seconds to bind its
 // port, and the forward accepts connections before the runner listens, so a
 // single probe would almost always fail.
-func waitForReady(ctx context.Context, c runnerClient, budget time.Duration) error {
+func waitForReady(ctx context.Context, c runnerClient, budget time.Duration, sess deviceSession) error {
 	deadline := time.Now().Add(budget)
+	// 会话支持时把 runner goroutine 的退出/失败也纳入等待：真因（锁屏、
+	// 开发者模式/UI 自动化未开、runner 崩溃）比 health 连接超时有用得多。
+	var runnerErrCh <-chan error
+	if src, ok := sess.(runnerErrorSource); ok {
+		runnerErrCh = src.RunnerErr()
+	}
 	var last error
 	for {
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -383,6 +458,11 @@ func waitForReady(ctx context.Context, c runnerClient, budget time.Duration) err
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case runErr := <-runnerErrCh:
+			if runErr == nil {
+				runErr = errors.New("runner exited before becoming ready")
+			}
+			return fmt.Errorf("runner failed before becoming ready: %w", runErr)
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
@@ -411,5 +491,8 @@ func tailString(s string, n int) string {
 	return s
 }
 
-// Compile-time check that Link satisfies wda.Client.
-var _ wda.Client = (*Link)(nil)
+// Compile-time checks that both transports satisfy the shared interface.
+var (
+	_ wda.Client = (*Link)(nil)
+	_ DeviceLink = (*Link)(nil)
+)

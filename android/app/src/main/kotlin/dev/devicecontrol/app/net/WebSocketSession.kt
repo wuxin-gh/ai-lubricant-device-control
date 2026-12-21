@@ -64,6 +64,13 @@ class WebSocketSession {
     var closeCode: Int = -1
         private set
 
+    /**
+     * [SessionListener.onFailure] 的异常分类（人话）。closeCode=-1 时由 WsClient
+     * 用作断开原因——「服务端重启造成的 RST」与「手机网络故障」要分得开。
+     */
+    @Volatile
+    var failureDetail: String? = null
+
     /** Sends a frame as JSON. Returns false if the WS rejected the send (backpressure). */
     fun outbound(frame: Any): Boolean {
         val text = WireJson.encodeToString(serializerFor(frame), frame)
@@ -186,6 +193,7 @@ class SessionListener(
         // 之前静默——拨号失败（超时/拒连/代理挡 WS 升级/证书…）只 onClose(-1)，
         // logcat 一个字都没有。打全异常，第一眼看到死因。
         android.util.Log.e("DC:WsSession", "onFailure url=$url respCode=${response?.code}", t)
+        session.failureDetail = classifyFailure(t)
         session.onClose(-1)
     }
 
@@ -204,3 +212,30 @@ private fun serializerFor(frame: Any): KSerializer<Any> = when (frame) {
     is EventFrame -> EventFrame.serializer()
     else -> throw IllegalArgumentException("no wire serializer for ${frame::class}")
 } as KSerializer<Any>
+
+/**
+ * 把 [WebSocketListener.onFailure] 的异常翻译成一句人话，随下次 register 的
+ * `device_info.last_error` 上报服务端。
+ *
+ * 诊断价值：之前 -1 一律记「网络错误」，服务端重启（RST/EOF）、手机断网、
+ * 地址填错（DNS/拒连）在网页上看起来一模一样。按异常类型拆开才能一眼定位。
+ */
+internal fun classifyFailure(t: Throwable): String = when (t) {
+    // 服务端进程被杀/重启：对端直接关 socket，读端拿到 EOF 或 reset。
+    is java.io.EOFException -> "服务端断开连接"
+    // 手机侧网络不可用 / 地址错误：连不上、解析不了、路由不可达。
+    // （ConnectException / NoRouteToHostException 都是 SocketException 子类，
+    //   必须排在 SocketException 之前，否则会被 "重置/关闭" 分支吞掉。）
+    is java.net.ConnectException,
+    is java.net.NoRouteToHostException,
+    is java.net.UnknownHostException -> "连不上服务器（网络不可达或地址错误）"
+    is java.net.SocketException ->
+        if (t.message.orEmpty().contains("reset", ignoreCase = true) ||
+            t.message.orEmpty().contains("closed", ignoreCase = true)
+        ) "服务端断开连接"
+        else "网络错误（${t.message ?: t.javaClass.simpleName}）"
+    // 网络切换/信号差导致的超时，或 pingInterval 收不到 pong（半开连接）。
+    is java.net.SocketTimeoutException -> "网络超时"
+    is javax.net.ssl.SSLException -> "SSL/证书错误"
+    else -> "网络错误（${t.javaClass.simpleName}）"
+}

@@ -79,6 +79,25 @@
             android:layout_height="wrap_content"
             android:text="@string/oem_background_btn" />
 
+        <!-- Keep-awake switch: a held SCREEN_BRIGHT_WAKE_LOCK keeps the screen on
+             while the app process lives (screen-off kills a11y injection, so an
+             automation device farm wants this always on). State persists in
+             SharedPreferences; the foreground service re-acquires on start. -->
+        <TextView
+            android:id="@+id/keep_awake_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
+            tools:text="@string/keep_awake_off"
+            tools:ignore="MissingDefaultResource" />
+
+        <Button
+            android:id="@+id/keep_awake_btn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/keep_awake_enable_btn" />
+
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
@@ -117,6 +136,23 @@
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:visibility="gone">
+
+            <!-- 扫码配对：网页端生成的 ailubricant://pair?v=1&server=…&code=… 二维码。
+                 扫到后只预填下面两个输入框（可编辑），不自动提交。 -->
+            <Button
+                android:id="@+id/pair_scan_btn"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/pair_scan_btn" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="4dp"
+                android:paddingBottom="8dp"
+                android:text="@string/pair_scan_hint"
+                android:textColor="@android:color/darker_gray"
+                android:textSize="12sp" />
 
             <EditText
                 android:id="@+id/server_url"
@@ -314,6 +350,34 @@
                 android:textStyle="bold"
                 tools:text="@string/status_connected"
                 tools:ignore="MissingDefaultResource" />
+
+            <!-- ADB 自连通道（初始化硬条件）：状态行 + 手动重连。状态与服务端共享
+                 AdbController.state，经 AdbStateHolder 桥到本机 UI；未连接时状态行尾部
+                 带可点「去开启无线调试»」链接，重连按钮立即跑一遍 connect 三路径。 -->
+            <TextView
+                android:id="@+id/adb_channel_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingBottom="4dp"
+                android:textSize="13sp"
+                tools:text="ADB 通道：已连接（tcpip）"
+                tools:ignore="MissingDefaultResource" />
+
+            <TextView
+                android:id="@+id/adb_channel_hint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingBottom="8dp"
+                android:textColor="@android:color/darker_gray"
+                android:textSize="12sp"
+                tools:text="@string/adb_channel_hint_fix"
+                tools:ignore="MissingDefaultResource" />
+
+            <Button
+                android:id="@+id/adb_reconnect_btn"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/adb_reconnect" />
 
             <Button
                 android:id="@+id/check_update_btn"

@@ -110,11 +110,25 @@ func (c *HTTPClient) readScreenInfo(ctx context.Context) {
 	// Probe pixelRatio FIRST: window/size comes back in points and must be
 	// multiplied by scale to reach physical pixels, so scale has to be known
 	// before the multiply.
+	//
+	// Two spellings exist in the wild: newer WDA forks report `pixelRatio`
+	// (real devices), the preinstalled simulator runner reports `scale`
+	// (verified live 2026-11-22: /wda/screen → {"scale":3,"screenSize":…}).
+	// Reading only pixelRatio silently fell back to 2 on @3x simulators, so
+	// every physical→point conversion divided by the wrong factor and taps
+	// landed in the wrong place (page appeared "not to react").
 	var scr struct {
 		PixelRatio float64 `json:"pixelRatio"`
+		Scale      float64 `json:"scale"`
 	}
-	if _, err := c.do(ctx, http.MethodGet, routeScreen(c.session), nil, &scr); err == nil && scr.PixelRatio >= 1 {
-		c.scale = int(scr.PixelRatio)
+	if _, err := c.do(ctx, http.MethodGet, routeScreen(c.session), nil, &scr); err == nil {
+		ratio := scr.PixelRatio
+		if ratio < 1 {
+			ratio = scr.Scale
+		}
+		if ratio >= 1 {
+			c.scale = int(ratio)
+		}
 	}
 	if c.scale <= 0 {
 		c.scale = 2

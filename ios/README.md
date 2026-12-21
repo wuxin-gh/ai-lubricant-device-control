@@ -34,9 +34,15 @@ implemented and tested:
   dynamic port forwarding, and automatic scale/bounds detection.
 - ✅ **iOS 17+ RSD tunnel**: `node-ios` embeds go-ios's TunnelManager in
   userspace mode (no root/sudo): tunnels come up automatically for attached USB
-  iPhones (17.4+; 17.0–17.3 need a root tunnel agent and are reported as
-  unsupported), and `devicelink` attaches the RSD provider before every WDA
-  launch, so 17+ devices need no separate `ios tunnel start` process.
+  iPhones on 17.4+. iOS 17.0–17.3 have no userspace path (Apple only ships the
+  kernel-tunnel protocol for them): the node falls back to a kernel tunnel when
+  it runs elevated (Windows: administrator + bundled wintun.dll; Linux/macOS:
+  root or CAP_NET_ADMIN), and reports `kernel_tunnel_no_admin` /
+  `kernel_tunnel_wintun_missing` otherwise. 17.0–17.3 tunnels are discovered
+  over the LAN (mDNS), so the phone must share a network with the host —
+  `tunnel_device_unreachable` means exactly that. `devicelink` attaches the RSD
+  provider before every WDA launch, so 17+ devices need no separate
+  `ios tunnel start` process.
 - ✅ **iOS host node** (`nodes/ios/`): NodeConnect-based control plane with
   device discovery, automated claim flow, WDA signing/installation/renewal jobs,
   and multi-device orchestration.

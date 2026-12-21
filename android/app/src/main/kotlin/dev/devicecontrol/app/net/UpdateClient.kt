@@ -15,6 +15,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
@@ -43,7 +44,13 @@ class UpdateClient(
     /** 检查结果：无更新 / 有更新（附版本与下载地址）。 */
     sealed class UpdateInfo {
         object UpToDate : UpdateInfo()
-        data class Available(val version: String, val downloadUrl: String) : UpdateInfo()
+        data class Available(
+            val version: String,
+            val downloadUrl: String,
+            /** 发布 manifest 记录的 sha256（"sha256:<hex>"）；服务端校验用，空 = 旧快照无此字段。 */
+            val digest: String? = null,
+            val sizeBytes: Long? = null,
+        ) : UpdateInfo()
     }
 
     class UpdateCheckException(message: String, cause: Throwable? = null) : Exception(message, cause)
@@ -92,7 +99,12 @@ class UpdateClient(
         val downloadUrl = resolveDownloadUrl(raw, base)
             ?: throw UpdateCheckException("无法解析下载地址")
         if (isNewer(latest, currentVersion())) {
-            UpdateInfo.Available(version = latest, downloadUrl = downloadUrl)
+            UpdateInfo.Available(
+                version = latest,
+                downloadUrl = downloadUrl,
+                digest = android.digest,
+                sizeBytes = android.size_bytes,
+            )
         } else {
             UpdateInfo.UpToDate
         }
@@ -116,23 +128,43 @@ class UpdateClient(
      * 下载 APK 到 cacheDir/apk/ 并返回触发系统安装器的 intent。
      * 返回的版本号供 UI 提示。下载走直链（marketplace 发布资产的 download_url）。
      */
-    suspend fun downloadAndInstallPrompt(downloadUrl: String): String = withContext(Dispatchers.IO) {
+    suspend fun downloadAndInstallPrompt(info: UpdateInfo.Available): String = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "apk").apply { mkdirs() }
-        // 固定文件名：旧包会被覆盖，缓存不累积多版本。
-        val target = File(dir, "device-control-update.apk")
-        val tmp = File(dir, "device-control-update.apk.part")
+        // 关键防线（0.3.5 修复）：下载前先清空 apk 缓存目录里的一切旧文件——
+        // 旧完整包/半截 .part 都不留。旧实现固定文件名+覆盖，系统安装器若持有
+        // 旧文件的待安装会话，用户点"安装"拿到的是旧字节（0.3.2 装出 0.3.2 的
+        // 根因）。版本化文件名 + 目录清空双保险：每个版本独立文件、无任何残留。
+        dir.listFiles()?.forEach { it.delete() }
+        val fileName = "device-control-update-${info.version}.apk"
+        val target = File(dir, fileName)
+        val tmp = File(dir, "$fileName.part")
         runCatching {
             val client = okHttpClient.newBuilder()
                 .callTimeout(15, TimeUnit.MINUTES)
                 .build()
-            client.newCall(Request.Builder().url(downloadUrl).build()).execute().use { resp ->
+            client.newCall(Request.Builder().url(info.downloadUrl).build()).execute().use { resp ->
                 if (!resp.isSuccessful) throw UpdateCheckException("下载失败 HTTP ${resp.code}")
                 resp.body?.byteStream()?.use { input ->
                     tmp.outputStream().use { output -> input.copyTo(output) }
                 } ?: throw UpdateCheckException("下载响应为空")
             }
             if (tmp.length() == 0L) throw UpdateCheckException("下载内容为空")
-            if (target.exists()) target.delete()
+            // 完整性：size 与 sha256 双校验（服务端快照缺字段时跳过对应项，不阻断）。
+            info.sizeBytes?.let { expected ->
+                if (tmp.length() != expected) {
+                    throw UpdateCheckException("下载不完整（${tmp.length()}/${expected} 字节）")
+                }
+            }
+            info.digest?.let { declared ->
+                val expectedHex = declared.removePrefix("sha256:").trim().lowercase()
+                if (expectedHex.isNotEmpty()) {
+                    val actual = MessageDigest.getInstance("SHA-256").digest(tmp.readBytes())
+                    val actualHex = actual.joinToString("") { "%02x".format(it) }
+                    if (actualHex != expectedHex) {
+                        throw UpdateCheckException("安装包校验失败（sha256 不匹配），请重试")
+                    }
+                }
+            }
             if (!tmp.renameTo(target)) throw UpdateCheckException("缓存写入失败")
         }.getOrElse {
             tmp.delete()
@@ -183,6 +215,8 @@ class UpdateClient(
             val version: String? = null,
             val download_url: String? = null,
             val proxy_download_url: String? = null,
+            val digest: String? = null,
+            val size_bytes: Long? = null,
         )
     }
 

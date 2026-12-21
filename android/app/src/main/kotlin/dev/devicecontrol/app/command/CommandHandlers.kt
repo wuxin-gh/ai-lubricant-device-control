@@ -15,7 +15,10 @@ import dev.devicecontrol.core.accessibility.BoundsData
 import dev.devicecontrol.core.accessibility.DeviceControlAccessibilityService
 import dev.devicecontrol.core.accessibility.ScrollDirection
 import dev.devicecontrol.core.screencapture.ScreenshotData
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.filter
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -23,6 +26,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -30,7 +34,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
 /**
- * The 16 command handlers wired into [CommandDispatcher].
+ * The command handlers wired into [CommandDispatcher].
  *
  * Each handler is a suspend lambda `suspend (JsonObject) -> JsonElement` returning the
  * `data` for an `ok=true` response. Handlers throw on failure — generally
@@ -46,6 +50,33 @@ import kotlinx.serialization.json.putJsonObject
 class CommandHandlers(
     private val graph: CoreGraph,
     private val context: Context,
+    /** install_apk 任务注册表。null 时 install 命令 unsupported。 */
+    private val installJobs: dev.devicecontrol.app.install.InstallJobRegistry? = null,
+    /** install_apk 的执行器（下载/校验/交给系统安装器，异步跑）。null 时 install 命令 unsupported。 */
+    private val apkInstaller: dev.devicecontrol.app.install.ApkInstaller? = null,
+    /** install_apk 需要的 coroutine scope（服务级，长于单次 call 的预算）。 */
+    private val installScope: kotlinx.coroutines.CoroutineScope? = null,
+    /** install_progress 事件出口：把 Job 帧转成 event 帧发给服务端。 */
+    private val onInstallProgress: (suspend (dev.devicecontrol.app.install.InstallJobRegistry.Job) -> Unit)? = null,
+    /** 吊起系统安装器（FileProvider + ACTION_VIEW）：返回 false = 吊起失败。 */
+    private val startInstallerActivity: (suspend (java.io.File) -> Boolean)? = null,
+    /** 解析 APK 目标包名（getPackageArchiveInfo）；install_apk 用。 */
+    private val resolveArchivePackage: ((java.io.File) -> String?)? = null,
+    /** installer 路径自动确认的 arm/disarm（jobId, 期望包, confirm）。 */
+    private val armInstallConfirm: ((String, String?, Boolean) -> Unit)? = null,
+    private val disarmInstallConfirm: ((String) -> Unit)? = null,
+    /** 无障碍脚本运行时。null = 旧装配点未接线，script_* 命令全部 unsupported。 */
+    private val scripts: dev.devicecontrol.app.scripts.ScriptRuntimeManager? = null,
+    /** 自连 adb 通道控制器。null 或未就绪 = adb 独占命令回 not_ready。 */
+    private val adbController: dev.devicecontrol.app.adb.AdbController? = null,
+    /** 自连 adb 二进制句柄（pull / 长命令流式 shell）。null = 录屏 unsupported。 */
+    private val adbBinaryRef: dev.devicecontrol.app.adb.AdbBinary? = null,
+    /** 录屏任务注册表。null = screen_record_* unsupported。 */
+    private val screenRecordJobs: dev.devicecontrol.app.record.ScreenRecordJobRegistry? = null,
+    /** 录屏执行器。null = screen_record_start unsupported。 */
+    private val screenRecorder: dev.devicecontrol.app.record.ScreenRecorder? = null,
+    /** 录屏进度出口：把 Job 帧转 screen_record_progress 事件发服务端。 */
+    private val onRecordProgress: (suspend (dev.devicecontrol.app.record.ScreenRecordJobRegistry.Job) -> Unit)? = null,
 ) {
     /** The flat `cmd → handler` table the dispatcher walks. */
     val dispatch: Map<String, suspend (JsonObject) -> JsonElement> =
@@ -68,6 +99,31 @@ class CommandHandlers(
             "list_apps" to ::listApps,
             "get_foreground_app" to ::getForegroundApp,
             "open_url" to ::openUrl,
+            // 应用安装/卸载：设备侧系统 UI（安装器 / ACTION_DELETE），需用户确认，
+            // 不经过 adb。旧的自连 adb 独占命令（shell/set_device_setting/
+            // grant_permission/push_file）已删除，dispatch 与 capabilities 同步移除。
+            "install_apk" to ::installApk,
+            "install_status" to ::installStatus,
+            "uninstall_app" to ::uninstallApp,
+            // adb 独占命令（2026-11 节点 adb 链路恢复）：自连 adb（127.0.0.1:5555）
+            // 就绪才声明；未就绪回 not_ready（可重试）。白名单两道闸见 shell handler。
+            "shell" to ::shell,
+            "set_device_setting" to ::setDeviceSetting,
+            "grant_permission" to ::grantPermission,
+            "push_file" to ::pushFile,
+            // 录屏（adb shell screenrecord）：异步 job，screen_record_status 轮询，
+            // 产物经 record-upload 端点落 server attachment_store。
+            "screen_record_start" to ::screenRecordStart,
+            "screen_record_stop" to ::screenRecordStop,
+            "screen_record_status" to ::screenRecordStatus,
+            // 无障碍脚本运行时（script_*）：App 哑执行器，服务端驱动部署/启停/对账。
+            "script_deploy" to ::scriptDeploy,
+            "script_start" to ::scriptStart,
+            "script_stop" to ::scriptStop,
+            "script_status" to ::scriptStatus,
+            "script_list" to ::scriptList,
+            "script_log" to ::scriptLog,
+            "script_remove" to ::scriptRemove,
         ).associate { it.first to it.second }
 
     // ── get_screen_state ──────────────────────────────────────────────────────────
@@ -304,6 +360,415 @@ class CommandHandlers(
     private suspend fun pressRecents(@Suppress("UNUSED_PARAMETER") args: JsonObject): JsonElement {
         graph.actionExecutor.pressRecents().getOrThrow()
         return buildJsonObject {}
+    }
+
+    // ── 应用安装 / 卸载 ──────────────────────────────────────────────────────────
+    //
+    // 安装（2026-11 恢复 adb 静默）：install_apk 支持两条路，由 route 参数决定：
+    //   · "adb"       —— 仅自连 adb 静默安装（`adb install -r`，shell uid 不弹框）；
+    //   · "installer" —— 仅设备侧下载 → FileProvider → ACTION_VIEW 系统安装器；
+    //   · "auto"(默认) —— adb 就绪则先 adb，失败降级 installer。
+    // installer 路若 confirm=true（默认）由设备端 InstallerConfirmer 代点确认框；
+    // 安装成功仅在 (a) adb Success 或 (b) 观察到期望包 PACKAGE_ADDED/REPLACED 或
+    // 成功页「完成」时才报 succeeded（有证据，不谎报）。装完只点「完成」，不点「打开」。
+    // 卸载一律走设备侧 ACTION_DELETE（不执行 pm uninstall），返回 pending_user_confirmation。
+    //
+    // install_apk 仍是异步命令：ack 立即返回 {job_id, route, stage}，下载/校验/安装
+    // 在 installScope 的后台协程里跑，每步经 onInstallProgress 发 install_progress 事件。
+
+    private suspend fun installApk(args: JsonObject): JsonElement {
+        val jobs = installJobs
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "install jobs not wired in this build")
+        val installer = apkInstaller
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "installer not wired in this build")
+        val scope = installScope
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "install scope not wired in this build")
+        val startInstaller = startInstallerActivity
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "installer handoff not wired in this build")
+        val url = args["apk_url"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: apk_url")
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            throw CommandException(ErrorCode.BAD_ARGS, "apk_url must be http/https: $url")
+        }
+        val sha = args["sha256"]?.jsonPrimitive?.contentOrNull ?: ""
+        // 旧客户端可能仍带 fallback；已无意义（路由改由 route 决定），静默忽略。
+        val requestedRoute = (args["route"]?.jsonPrimitive?.contentOrNull ?: "auto").lowercase()
+        if (requestedRoute !in setOf("auto", "adb", "installer")) {
+            throw CommandException(ErrorCode.BAD_ARGS, "route must be auto|adb|installer: $requestedRoute")
+        }
+        val confirm = args["confirm"]?.jsonPrimitive?.booleanOrNull ?: true
+        // job_id：服务端注入的（MCP 路径）原样用；没有就 App 生成（网页直发路径）。
+        val jobId = args["job_id"]?.jsonPrimitive?.contentOrNull
+            ?: "ins_" + java.util.UUID.randomUUID().toString().replace("-", "").take(20)
+
+        // 解析初始路由：adb 就绪且允许 adb → adb，否则 installer。route=adb 但通道未就绪
+        // 直接 not_ready（调用方据 retryable 决定重试或改 route）。
+        val adbReady = adbController?.isReady == true && adbBinaryRef != null
+        val initialRoute = when (requestedRoute) {
+            "adb" -> {
+                if (!adbReady) {
+                    throw CommandException(
+                        ErrorCode.NOT_READY,
+                        "route=adb requested but adb channel is not connected",
+                    )
+                }
+                "adb"
+            }
+            "installer" -> "installer"
+            else -> if (adbReady) "adb" else "installer"
+        }
+        // 自动确认是「调用方要」与「App 全局开关」相与。
+        val effectiveConfirm = confirm && dev.devicecontrol.app.storage.InstallSettings.isAutoConfirmEnabled(context)
+
+        jobs.create(jobId, initialRoute, effectiveConfirm)
+        val onProgress = onInstallProgress
+        if (onProgress != null) {
+            scope.launch {
+                // 只转本 job 的事件；终结帧发出后自行取消，避免 collector 泄漏。
+                jobs.progressFlow.filter { it.jobId == jobId }.collect { job ->
+                    onProgress(job)
+                    if (job.isTerminal) cancel()
+                }
+            }
+        }
+        // adb 安装器：只有确定走 adb（初始或 auto）时提供。
+        val adbBinary = adbBinaryRef
+        val adbInstall = if (requestedRoute != "installer" && adbBinary != null) {
+            dev.devicecontrol.app.install.ApkInstaller.AdbInstaller { apk ->
+                adbBinary.install(apk).getOrElse { t ->
+                    dev.devicecontrol.app.adb.AdbBinary.AdbInstallResult(
+                        success = false,
+                        output = t.message ?: t.javaClass.simpleName,
+                        failureKind = "channel",
+                    )
+                }
+            }
+        } else {
+            null
+        }
+        scope.launch {
+            installer.run(
+                jobId = jobId,
+                apkUrl = url,
+                sha256 = sha,
+                cacheDir = context.cacheDir,
+                route = requestedRoute,          // auto/adb/installer：ApkInstaller 据此决定降级
+                confirm = effectiveConfirm,
+                adbInstall = adbInstall,
+                resolveArchivePackage = resolveArchivePackage ?: { null },
+                armConfirmer = { id, pkg, c -> armInstallConfirm?.invoke(id, pkg, c) },
+                disarmConfirmer = { id -> disarmInstallConfirm?.invoke(id) },
+                startInstallerActivity = startInstaller,
+            )
+        }
+        return buildJsonObject {
+            put("job_id", jobId)
+            put("route", initialRoute)
+            put("stage", "started")
+            put("confirm", effectiveConfirm)
+            // user_confirmation_required 仅对 installer 路且未自动确认时才有意义。
+            put("user_confirmation_required", initialRoute == "installer" && !effectiveConfirm)
+            put(
+                "message",
+                if (initialRoute == "adb") "download accepted; silent install via adb in progress"
+                else "download accepted; will hand the APK to the system installer" +
+                    (if (effectiveConfirm) " (auto-confirm armed)" else " (user confirmation pending)"),
+            )
+        }
+    }
+
+    // ── adb 独占命令（spec §8.9，2026-11 恢复）────────────────────────────────
+    // 自连 adb 通道（AdbBinary，主路径 127.0.0.1:5555）就绪才可用：shell 白名单
+    // 两道闸、语义化 settings、运行时权限授予、静默卸载、push 文件。
+
+    /** shell 白名单（spec §8.9）：与 mcp_builtin/device_control/protocol.py SHELL_WHITELIST 同步。 */
+    private val SHELL_WHITELIST = setOf("pm", "settings", "input", "wm", "svc", "dumpsys")
+
+    /** `settings put` 的语义化 key → (namespace, settings key, 校验范围)。 */
+    private val DEVICE_SETTING_KEYS = mapOf(
+        "screen_off_timeout" to Triple("system", "screen_off_timeout", 1L..Int.MAX_VALUE.toLong()),
+        "stay_on_while_plugged_in" to Triple("global", "stay_on_while_plugged_in", 0L..7L),
+        "screen_brightness" to Triple("system", "screen_brightness", 0L..255L),
+        "volume_music" to Triple("system", "volume_music", 0L..15L),
+        "volume_ring" to Triple("system", "volume_ring", 0L..15L),
+    )
+
+    private fun requireAdb(name: String): dev.devicecontrol.app.adb.AdbController {
+        val ctl = adbController
+            ?: throw CommandException(ErrorCode.NOT_READY, "adb channel not wired in this build")
+        if (!ctl.isReady) {
+            throw CommandException(
+                ErrorCode.NOT_READY,
+                "adb channel not connected; waiting for tcpip(127.0.0.1:5555) or wireless debugging ($name)",
+            )
+        }
+        return ctl
+    }
+
+    private suspend fun shell(args: JsonObject): JsonElement {
+        val command = args["command"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: command")
+        val head = command.trim().split(Regex("\\s+")).firstOrNull()?.lowercase() ?: ""
+        // 两道闸的第二道（schema description 是第一道）：白名单外的命令一律拒绝，
+        // 绝不透传给 adb shell。
+        if (head !in SHELL_WHITELIST) {
+            throw CommandException(
+                ErrorCode.PERMISSION_DENIED,
+                "command not in whitelist (${SHELL_WHITELIST.joinToString("/")}): $head",
+            )
+        }
+        val ctl = requireAdb("shell")
+        val result = ctl.shell(command.trim())
+        val (exitCode, output) = result.getOrElse {
+            throw CommandException(ErrorCode.DEVICE_ERROR, "adb shell failed: ${it.message}")
+        }
+        return buildJsonObject {
+            put("exit_code", exitCode)
+            put("output", output.take(64 * 1024))
+        }
+    }
+
+    private suspend fun setDeviceSetting(args: JsonObject): JsonElement {
+        val key = args["key"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: key")
+        val value = args["value"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: value")
+        val (namespace, settingsKey, range) = DEVICE_SETTING_KEYS[key]
+            ?: throw CommandException(
+                ErrorCode.BAD_ARGS,
+                "unsupported setting key: $key (known: ${DEVICE_SETTING_KEYS.keys.joinToString("/")})",
+            )
+        val numeric = value.toLongOrNull()
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "value must be numeric: $value")
+        if (numeric !in range) {
+            throw CommandException(ErrorCode.BAD_ARGS, "value $numeric out of range for $key")
+        }
+        val ctl = requireAdb("set_device_setting")
+        val result = ctl.shell("settings put $namespace $settingsKey $numeric")
+        result.getOrElse {
+            throw CommandException(ErrorCode.DEVICE_ERROR, "adb shell failed: ${it.message}")
+        }
+        return buildJsonObject { put("applied", true) }
+    }
+
+    private suspend fun grantPermission(args: JsonObject): JsonElement {
+        val pkg = args["package"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: package")
+        val permission = args["permission"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: permission")
+        val ctl = requireAdb("grant_permission")
+        val result = ctl.shell("pm grant $pkg $permission")
+        val (_, output) = result.getOrElse {
+            throw CommandException(ErrorCode.DEVICE_ERROR, "adb shell failed: ${it.message}")
+        }
+        if (output.contains("not a changeable permission type", ignoreCase = true)) {
+            throw CommandException(ErrorCode.BAD_ARGS, "not a runtime permission: $permission")
+        }
+        return buildJsonObject { put("granted", true) }
+    }
+
+    private suspend fun pushFile(args: JsonObject): JsonElement {
+        val url = args["url"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: url")
+        val remotePath = args["remote_path"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: remote_path")
+        if (!remotePath.startsWith("/")) {
+            throw CommandException(ErrorCode.BAD_ARGS, "remote_path must be absolute: $remotePath")
+        }
+        val ctl = requireAdb("push_file")
+        // push 走「下载到 cache → base64 中转 shell 写目标」的近似（文本安全；
+        // 二进制由 base64 中转）。远程路径必须可写，否则 shell 返回非 0。
+        val cacheDir = context.cacheDir
+        val tmp = java.io.File(cacheDir, "push-${System.currentTimeMillis()}")
+        try {
+            val client = okhttp3.OkHttpClient.Builder()
+                .callTimeout(java.time.Duration.ofMinutes(15))
+                .build()
+            client.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { resp ->
+                if (!resp.isSuccessful) throw CommandException(ErrorCode.BAD_ARGS, "download failed: HTTP ${resp.code}")
+                resp.body?.byteStream()?.use { input -> tmp.outputStream().use { out -> input.copyTo(out) } }
+                    ?: throw CommandException(ErrorCode.DEVICE_ERROR, "download body empty")
+            }
+            val b64 = android.util.Base64.encodeToString(tmp.readBytes(), android.util.Base64.NO_WRAP)
+            val result = ctl.shell("echo '$b64' | base64 -d > '$remotePath'")
+            val (exitCode, output) = result.getOrElse {
+                throw CommandException(ErrorCode.DEVICE_ERROR, "adb shell failed: ${it.message}")
+            }
+            if (exitCode != 0) {
+                throw CommandException(ErrorCode.DEVICE_ERROR, "write failed: ${output.take(200)}")
+            }
+        } finally {
+            tmp.delete()
+        }
+        return buildJsonObject { put("pushed", true) }
+    }
+
+    // ── 录屏（screen_record_*，走 adb shell screenrecord）──────────────────────
+
+    private suspend fun screenRecordStart(args: JsonObject): JsonElement {
+        val jobs = screenRecordJobs
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "screen record jobs not wired in this build")
+        val runner = screenRecorder
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "screen recorder not wired in this build")
+        val scope = installScope
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "record scope not wired in this build")
+        val ctl = requireAdb("screen_record_start")
+        val maxSeconds = args["max_seconds"]?.jsonPrimitive?.intOrNull ?: 180
+        if (maxSeconds !in 1..3600) {
+            throw CommandException(ErrorCode.BAD_ARGS, "max_seconds out of range 1..3600: $maxSeconds")
+        }
+        val jobId = args["job_id"]?.jsonPrimitive?.contentOrNull
+            ?: "rec_" + java.util.UUID.randomUUID().toString().replace("-", "").take(20)
+        jobs.create(jobId)
+        val onProgress = onRecordProgress
+        if (onProgress != null) {
+            scope.launch {
+                jobs.progressFlow.collect { job ->
+                    if (job != null && job.jobId == jobId) {
+                        onProgress(job)
+                    }
+                }
+            }
+        }
+        // adbPull / adbStream 由 AdbBinary 提供的字段桥进 runner（handler 只认
+        // controller 的 shell 钩子 + 注入的 pull/stream）。
+        val adbBinary = adbBinaryRef
+        scope.launch {
+            runner.run(
+                jobId = jobId,
+                maxSeconds = maxSeconds,
+                adbShell = { cmd -> ctl.shell(cmd) },
+                adbPull = { remote, local -> adbBinary?.pull(remote, local)
+                    ?: Result.failure(IllegalStateException("adb pull not wired")) },
+                adbStream = { cmd -> adbBinary?.shellStreaming(cmd) },
+            )
+        }
+        return buildJsonObject {
+            put("job_id", jobId)
+            put("route", "adb_screenrecord")
+            put("segment_seconds", dev.devicecontrol.app.record.ScreenRecordJobRegistry.SEGMENT_SECONDS)
+        }
+    }
+
+    private suspend fun screenRecordStop(args: JsonObject): JsonElement {
+        val jobs = screenRecordJobs
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "screen record jobs not wired in this build")
+        val runner = screenRecorder
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "screen recorder not wired in this build")
+        val jobId = args["job_id"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: job_id")
+        val job = jobs.get(jobId) ?: throw CommandException(ErrorCode.NOT_FOUND, "unknown record job: $jobId")
+        if (job.stage !in setOf("started", "recording")) {
+            throw CommandException(ErrorCode.DEVICE_ERROR, "job not recording (stage=${job.stage})")
+        }
+        jobs.update(jobId, dev.devicecontrol.app.record.ScreenRecordJobRegistry.Stage.STOPPING)
+        val stopped = runner.stop(jobId)
+        return buildJsonObject {
+            put("job_id", jobId)
+            put("stopped", stopped)
+        }
+    }
+
+    private suspend fun screenRecordStatus(args: JsonObject): JsonElement {
+        val jobs = screenRecordJobs
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "screen record jobs not wired in this build")
+        val jobId = args["job_id"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: job_id")
+        val job = jobs.get(jobId)
+            ?: throw CommandException(ErrorCode.NOT_FOUND, "unknown record job: $jobId")
+        return buildJsonObject {
+            put("job_id", job.jobId)
+            put("stage", job.stage)
+            put("progress", job.progress)
+            put("segments", job.segments.size)
+            putJsonArray("attachments") {
+                job.segments.forEach { seg ->
+                    add(kotlinx.serialization.json.buildJsonObject {
+                        put("index", seg.index)
+                        put("attachment_id", seg.attachmentId)
+                        put("size_bytes", seg.sizeBytes)
+                    })
+                }
+            }
+            if (job.error != null) put("error", job.error)
+        }
+    }
+
+    private suspend fun installStatus(args: JsonObject): JsonElement {
+        val jobs = installJobs
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "install jobs not wired in this build")
+        val jobId = args["job_id"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: job_id")
+        val job = jobs.get(jobId)
+            ?: throw CommandException(ErrorCode.NOT_FOUND, "unknown install job: $jobId")
+        return buildJsonObject {
+            put("job_id", job.jobId)
+            put("stage", job.stage)
+            put("progress", job.progress)
+            put("route", job.route)
+            if (job.error != null) put("error", job.error)
+            if (job.packageName != null) put("package", job.packageName)
+            put("confirm", job.confirm)
+            if (job.evidence != null) put("evidence", job.evidence)
+            if (job.reason != null) put("reason", job.reason)
+            // 只有 installer 路且未自动确认、还在等确认时才需要用户动手。
+            put(
+                "user_confirmation_required",
+                job.route == "installer" && !job.confirm &&
+                    job.stage in setOf("installing", "awaiting_confirm"),
+            )
+        }
+    }
+
+    /**
+     * 卸载：弹设备侧系统卸载确认（`ACTION_DELETE`），不执行 `pm uninstall`。
+     *
+     * 不需要（也不尝试）检测卸载结果——确认框由系统管理，调用方应把本条命令的
+     * `pending_user_confirmation` 当作「已弹窗，等用户操作」，之后用 `list_apps`
+     * 或 `get_foreground_app` 复核。包不存在时直接 `not_found`（不弹无意义的确认框）。
+     */
+    private suspend fun uninstallApp(args: JsonObject): JsonElement {
+        val pkg = args["package"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: package")
+        // 包名只允许合法字符：拼进 package: Uri 前收敛，避免 intent 注入。
+        if (!pkg.matches(PACKAGE_NAME_RE)) {
+            throw CommandException(ErrorCode.BAD_ARGS, "invalid package name: $pkg")
+        }
+        val installed = try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(pkg, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+        if (!installed) {
+            throw CommandException(ErrorCode.NOT_FOUND, "package not installed: $pkg")
+        }
+
+        val delete = Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val started = runCatching { context.startActivity(delete) }.isSuccess
+        if (!started) {
+            // 少数 ROM 没有处理 ACTION_DELETE 的应用商店/设置页：退回应用详情页，
+            // 用户在那里同样能卸载（仍需系统确认）。
+            val details = Intent(
+                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$pkg"),
+            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            val fallbackStarted = runCatching { context.startActivity(details) }.isSuccess
+            if (!fallbackStarted) {
+                throw CommandException(
+                    ErrorCode.DEVICE_ERROR,
+                    "no system uninstaller/app-details screen available for $pkg",
+                )
+            }
+        }
+        return buildJsonObject {
+            put("uninstalled", false)
+            put("pending_user_confirmation", true)
+            put("message", "system uninstall confirmation shown; the user must confirm on the device")
+        }
     }
 
     // ── apps ──────────────────────────────────────────────────────────────────────
@@ -602,9 +1067,72 @@ class CommandHandlers(
         }
     }
 
+    // ── 无障碍脚本运行时（script_*）─────────────────────────────────────────────
+    // App 哑执行器：部署/启停/对账全部由服务端驱动（服务端是期望状态的权威源），
+    // 这里只做参数装配与错误映射。运行时未接线（旧装配点）时统一 unsupported。
+
+    private fun scriptRuntime(): dev.devicecontrol.app.scripts.ScriptRuntimeManager =
+        scripts
+            ?: throw CommandException(ErrorCode.UNSUPPORTED, "script runtime not wired in this build")
+
+    private suspend fun scriptDeploy(args: JsonObject): JsonElement {
+        val scriptId = args["script_id"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: script_id")
+        val version = args["version"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: version")
+        val manifest = args["manifest"] as? JsonObject
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required object field: manifest")
+        val url = args["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val sourceB64 = args["source_b64"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        if (url == null && sourceB64 == null) {
+            throw CommandException(ErrorCode.BAD_ARGS, "either 'url' or 'source_b64' is required")
+        }
+        val sha256 = args["sha256"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        return scriptRuntime().deploy(scriptId, version, manifest, url, sourceB64, sha256)
+    }
+
+    private suspend fun scriptStart(args: JsonObject): JsonElement {
+        val scriptId = args["script_id"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: script_id")
+        val version = args["version"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val startArgs = args["args"] as? JsonObject
+        return scriptRuntime().start(scriptId, version, startArgs)
+    }
+
+    private suspend fun scriptStop(args: JsonObject): JsonElement {
+        val scriptId = args["script_id"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: script_id")
+        return scriptRuntime().stop(scriptId)
+    }
+
+    private suspend fun scriptStatus(args: JsonObject): JsonElement {
+        val scriptId = args["script_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        return scriptRuntime().statuses(scriptId)
+    }
+
+    private suspend fun scriptList(@Suppress("UNUSED_PARAMETER") args: JsonObject): JsonElement =
+        scriptRuntime().statuses(null)
+
+    private suspend fun scriptLog(args: JsonObject): JsonElement {
+        val scriptId = args["script_id"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: script_id")
+        val tailBytes = args["tail_bytes"]?.jsonPrimitive?.intOrNull
+        val tailLines = args["tail_lines"]?.jsonPrimitive?.intOrNull
+        return scriptRuntime().log(scriptId, tailBytes, tailLines)
+    }
+
+    private suspend fun scriptRemove(args: JsonObject): JsonElement {
+        val scriptId = args["script_id"]?.jsonPrimitive?.contentOrNull
+            ?: throw CommandException(ErrorCode.BAD_ARGS, "missing required field: script_id")
+        return scriptRuntime().remove(scriptId)
+    }
+
     companion object {
         private const val MAX_SCROLL_ATTEMPTS = 5
         private const val SETTLE_MS = 300L
+
+        /** 合法 Android 包名（拼进 `package:` Uri / 系统 Intent 前收敛，防注入）。 */
+        private val PACKAGE_NAME_RE = Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*")
 
         /** How long open_app waits for the target to take the foreground, and how often it polls. */
         private const val OPEN_APP_FOREGROUND_TIMEOUT_MS = 1500L

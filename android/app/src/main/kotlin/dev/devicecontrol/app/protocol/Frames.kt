@@ -89,6 +89,12 @@ data class EventFrame(
     val type: String = WireType.EVENT,
     val kind: String,
     val data: JsonElement? = null,
+    /**
+     * capabilities-changed 专用：能力集在**事件帧顶层**（spec §9；服务端
+     * sse_gateway 直接读 frame["capabilities"]，不进 data）。其它 kind 为 null
+     * 时序列化省略。
+     */
+    val capabilities: List<String>? = null,
 )
 
 fun heartbeat(deviceId: String, seq: Long) = HeartbeatFrame(deviceId = deviceId, seq = seq)

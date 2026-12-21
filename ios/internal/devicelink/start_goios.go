@@ -29,12 +29,12 @@ type goiosSession struct {
 	device   ios.DeviceEntry
 	hostPort int
 
-	mu       sync.Mutex
-	forward  *forward.ConnListener
-	cancel   context.CancelFunc
+	mu        sync.Mutex
+	forward   *forward.ConnListener
+	cancel    context.CancelFunc
 	runnerErr chan error
-	log      bytes.Buffer
-	closed   bool
+	log       bytes.Buffer
+	closed    bool
 }
 
 // HostPort implements deviceSession.
@@ -46,6 +46,11 @@ func (s *goiosSession) RunnerLog() string {
 	defer s.mu.Unlock()
 	return s.log.String()
 }
+
+// RunnerErr implements runnerErrorSource: the runner goroutine's terminal
+// error (nil = clean exit). waitForReady selects on it so a launch refusal
+// surfaces as the real error instead of a generic health-port timeout.
+func (s *goiosSession) RunnerErr() <-chan error { return s.runnerErr }
 
 // ListApps implements deviceSession via installationproxy (stable device
 // service; WDA's app-list route differs across forks).
@@ -285,7 +290,7 @@ func enrichWithTunnel(d ios.DeviceEntry) (ios.DeviceEntry, error) {
 			return ios.DeviceEntry{}, fmt.Errorf("read iOS version for %s: %w", udid, verr)
 		}
 		return ios.DeviceEntry{}, fmt.Errorf(
-			"no RSD tunnel for iOS %s device %s: the go-ios tunnel agent has not started it yet (userspace tunnels need iOS 17.4+; 17.0–17.3 require a root tunnel agent)",
+			"no RSD tunnel for iOS %s device %s: the go-ios tunnel agent has not started it yet (userspace tunnels need iOS 17.4+; 17.0–17.3 require a root tunnel agent, and their tunnel is discovered over the network — keep the phone on the same LAN as this host)",
 			version.String(), udid)
 	}
 

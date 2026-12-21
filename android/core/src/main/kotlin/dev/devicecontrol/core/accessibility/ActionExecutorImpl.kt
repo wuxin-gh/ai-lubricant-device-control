@@ -131,6 +131,31 @@ class ActionExecutorImpl
         }
 
         /**
+         * Pastes clipboard content into the editable node identified by [nodeId]
+         * (ACTION_PASTE).
+         */
+        override suspend fun pasteOnNode(
+            nodeId: String,
+            windows: List<WindowData>,
+        ): Result<Unit> {
+            return performNodeAction(nodeId, windows, "paste") { realNode ->
+                if (!realNode.isEditable) {
+                    return@performNodeAction Result.failure(
+                        IllegalStateException("Node '$nodeId' is not editable"),
+                    )
+                }
+                val success = realNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (success) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(
+                        RuntimeException("ACTION_PASTE failed on node '$nodeId'"),
+                    )
+                }
+            }
+        }
+
+        /**
          * Scrolls the node identified by [nodeId] in the given [direction].
          */
         override suspend fun scrollNode(

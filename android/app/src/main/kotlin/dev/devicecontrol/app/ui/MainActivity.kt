@@ -20,9 +20,13 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import dev.devicecontrol.app.ControlForegroundService
 import dev.devicecontrol.app.R
 import dev.devicecontrol.app.ServiceActions
+import dev.devicecontrol.app.net.AdbStateHolder
+import dev.devicecontrol.app.net.AdbUiState
 import dev.devicecontrol.app.net.ConnectionState
 import dev.devicecontrol.app.net.ConnectionStateHolder
 import dev.devicecontrol.app.net.DeviceInfo
@@ -59,7 +63,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var batteryStatus: TextView
     private lateinit var batteryBtn: Button
     private lateinit var oemBgBtn: Button
+    private lateinit var keepAwakeStatus: TextView
+    private lateinit var keepAwakeBtn: Button
     private lateinit var pairingForm: View
+    private lateinit var scanPairBtn: Button
     private lateinit var serverUrlEdit: EditText
     private lateinit var localInfo: TextView
     private lateinit var codeBoxes: Array<EditText>
@@ -71,7 +78,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var disconnectBtn: Button
     private lateinit var unpairBtn: Button
 
+    /** ADB 自连通道状态行 + 修复提示 + 重连按钮（App 本机可见、可手动重连）。 */
+    private lateinit var adbChannelStatus: TextView
+    private lateinit var adbChannelHint: TextView
+    private lateinit var adbReconnectBtn: Button
+    /** 上一次渲染的 adb 状态文本：内容未变不重设，避免打断「去开启」链接点击。 */
+    private var lastAdbStatusText = ""
+
     private val credentialStore by lazy { CredentialStore(this) }
+    private val keepAwakeManager by lazy { dev.devicecontrol.app.storage.KeepAwakeManager.get(this) }
     private val okHttpClient by lazy { okhttp3.OkHttpClient() }
     private val updateClient by lazy { UpdateClient(this, okHttpClient) }
     private var justPaired = false
@@ -88,6 +103,18 @@ class MainActivity : AppCompatActivity() {
     /** 程序化改写格子内容时挂起 watcher，避免焦点跳转/格式化递归。 */
     private var editingBoxes = false
 
+    /**
+     * 扫码配对：zxing-android-embedded 的 [ScanContract]（内部拉起 CaptureActivity，
+     * 摄像头权限由该 Activity 自行申请）。回调里**只预填**表单，不自动提交。
+     */
+    private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val contents = result?.contents
+        if (!contents.isNullOrBlank()) {
+            applyScannedPairing(contents)
+        }
+        // result == null / contents 为空 = 用户取消或没扫到，保持表单原样。
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -97,7 +124,10 @@ class MainActivity : AppCompatActivity() {
         batteryStatus = findViewById(R.id.battery_status)
         batteryBtn = findViewById(R.id.battery_btn)
         oemBgBtn = findViewById(R.id.oem_background_btn)
+        keepAwakeStatus = findViewById(R.id.keep_awake_status)
+        keepAwakeBtn = findViewById(R.id.keep_awake_btn)
         pairingForm = findViewById(R.id.pairing_form)
+        scanPairBtn = findViewById(R.id.pair_scan_btn)
         serverUrlEdit = findViewById(R.id.server_url)
         localInfo = findViewById(R.id.local_info)
         codeBoxes = Array(8) { findViewById<EditText>(pairCodeIds[it]) }
@@ -108,6 +138,9 @@ class MainActivity : AppCompatActivity() {
         checkUpdateBtn = findViewById(R.id.check_update_btn)
         disconnectBtn = findViewById(R.id.disconnect_btn)
         unpairBtn = findViewById(R.id.unpair_btn)
+        adbChannelStatus = findViewById(R.id.adb_channel_status)
+        adbChannelHint = findViewById(R.id.adb_channel_hint)
+        adbReconnectBtn = findViewById(R.id.adb_reconnect_btn)
 
         // 标题旁的版本号：直接读已安装包的 versionName，永远反映本机当前装的版本。
         findViewById<TextView>(R.id.app_version).text = runCatching {
@@ -118,6 +151,10 @@ class MainActivity : AppCompatActivity() {
         setupPairingForm()
         renderLocalInfo()
         updateUiForCredentialState()
+
+        // 外部拉起自动配对（与 iOS 宿主同构）：`am start --es dc_url <server>
+        // --es dc_code <code>` 拉起本页时，用户零输入完成配对。
+        handleLaunchPairingIntent(intent)
 
         // Live-refresh accessibility + battery status while resumed. The user may
         // toggle the a11y switch in system settings (or the ROM may kill/rebind the
@@ -130,6 +167,7 @@ class MainActivity : AppCompatActivity() {
                 while (true) {
                     setupAccessibilityUi()
                     renderBatteryUi()
+                    renderKeepAwakeUi()
                     delay(1500)
                 }
             }
@@ -140,6 +178,11 @@ class MainActivity : AppCompatActivity() {
             ConnectionStateHolder.state.collect { state ->
                 renderState(state)
             }
+        }
+
+        // ADB 自连通道：连接/掉线/手动重连的实时状态（服务唯一写者，经 AdbStateHolder 桥）。
+        lifecycleScope.launch {
+            AdbStateHolder.state.collect { renderAdbChannelUi(it) }
         }
 
         openAccessibilityBtn.setOnClickListener {
@@ -162,6 +205,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         oemBgBtn.setOnClickListener { openOemBackgroundSettings() }
+
+        // 保持唤醒开关：开/关都是本地动作（wakelock acquire/release + 落盘），
+        // 不依赖连接状态——未配对也能开。
+        keepAwakeBtn.setOnClickListener {
+            val next = !keepAwakeManager.isEnabled()
+            keepAwakeManager.setEnabled(next)
+            renderKeepAwakeUi()
+            Toast.makeText(
+                this,
+                if (next) R.string.keep_awake_on_toast else R.string.keep_awake_off_toast,
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+        renderKeepAwakeUi()
+
+
+        scanPairBtn.setOnClickListener {
+            // 扫码只是输入方式：扫到后预填地址和配对码，用户核对/修改后自己点「配对并连接」。
+            runCatching { scanLauncher.launch(buildScanOptions()) }.onFailure {
+                Toast.makeText(this, R.string.pair_scan_unavailable, Toast.LENGTH_LONG).show()
+            }
+        }
 
         pairBtn.setOnClickListener {
             val url = serverUrlEdit.text.toString().trim()
@@ -194,6 +259,16 @@ class MainActivity : AppCompatActivity() {
             startService(intent)
         }
 
+        // 重连自连 adb 通道：立即跑一遍 connect 三路径（tcpip 5555 / 无线调试 mDNS /
+        // 上次端口），不等自愈循环 20s 下一 tick。结果经 AdbStateHolder 推回刷状态行。
+        adbReconnectBtn.setOnClickListener {
+            val intent = Intent(this, ControlForegroundService::class.java).apply {
+                action = ServiceActions.ACTION_ADB_RECONNECT
+            }
+            startService(intent)
+            Toast.makeText(this, R.string.adb_reconnect_toast, Toast.LENGTH_SHORT).show()
+        }
+
         checkUpdateBtn.setOnClickListener {
             // 任何时候点击都走我们的更新逻辑：已配对→查 marketplace 最新版→下载→系统安装；
             // 未配对→提示先填地址完成配对（更新接口与配对地址同源）。
@@ -219,7 +294,7 @@ class MainActivity : AppCompatActivity() {
                                 getString(R.string.update_download_started, info.version),
                                 Toast.LENGTH_LONG,
                             ).show()
-                            updateClient.downloadAndInstallPrompt(info.downloadUrl)
+                            updateClient.downloadAndInstallPrompt(info)
                             // 系统安装器已拉起；按钮恢复可点以便重试/再查。
                         }
                     }
@@ -235,16 +310,26 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // 解除配对：先弹确认框（默认焦点在「取消」上，误触可返回取消），确认才执行。
+        // 解除会停脚本+清凭据+服务端可撤销设备行，属于破坏性操作，不做二次确认
+        // 容易因误触直接断开。原「重置连接」本地逃生门已删除——解除配对即唯一出口。
         unpairBtn.setOnClickListener {
-            val intent = Intent(this, ControlForegroundService::class.java).apply {
-                action = ServiceActions.ACTION_UNPAIR
-            }
-            startService(intent)
-            // The service clears the credential; refresh the form once it settles.
-            lifecycleScope.launch {
-                kotlinx.coroutines.delay(300)
-                updateUiForCredentialState()
-            }
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle(R.string.unpair_confirm_title)
+                .setMessage(R.string.unpair_confirm_message)
+                .setNegativeButton(R.string.unpair_confirm_cancel, null)
+                .setPositiveButton(R.string.unpair_confirm_ok) { _, _ ->
+                    val intent = Intent(this, ControlForegroundService::class.java).apply {
+                        action = ServiceActions.ACTION_UNPAIR
+                    }
+                    startService(intent)
+                    // The service clears the credential; refresh the form once it settles.
+                    lifecycleScope.launch {
+                        kotlinx.coroutines.delay(300)
+                        updateUiForCredentialState()
+                    }
+                }
+                .show()
         }
 
         // If we already have a credential, start the foreground service so it dials.
@@ -253,12 +338,78 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 扫码结果 → 预填配对表单（可编辑），**不自动提交**。
+     *
+     * 二维码格式由网页端生成：`ailubricant://pair?v=1&server=<urlencoded>&code=<配对码>`。
+     * 解析失败只提示，不动表单；解析成功把 server 填进地址框、code 按 8 格散开
+     * （与整段粘贴同一条路径，[distributePasted]），用户可随时改。
+     */
+    private fun applyScannedPairing(raw: String) {
+        val payload = dev.devicecontrol.app.pairing.PairingQr.parse(raw)
+        if (payload == null) {
+            Toast.makeText(this, R.string.pair_scan_invalid, Toast.LENGTH_LONG).show()
+            return
+        }
+        serverUrlEdit.setText(payload.server)
+        // 8 格逐字填入；写格子用 editingBoxes 挂起 watcher，避免中途触发跳格/格式化。
+        distributePasted(0, payload.code)
+        updatePairButton()
+        Toast.makeText(this, R.string.pair_scan_filled, Toast.LENGTH_LONG).show()
+    }
+
+    /** 扫码界面参数：只认二维码、不锁方向、关闭提示音。 */
+    private fun buildScanOptions(): ScanOptions = ScanOptions().apply {
+        setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+        setPrompt(getString(R.string.pair_scan_prompt))
+        setBeepEnabled(false)
+        setBarcodeImageEnabled(false)
+        setOrientationLocked(false)
+    }
+
+    /**
+     * 读取节点经 `am start` 塞进 Intent 的配对信息（`dc_url` / `dc_code`），
+     * 有就自动走服务配对——用户不需要在任何输入框里敲东西。
+     *
+     * 服务端/控制台经 `am start -n …MainActivity --es dc_url … --es dc_code …`
+     * 拉起本页，收到 extras 即调 ACTION_PAIR；配对成功后照常拨号连服务端。
+     *
+     * 兼容 `onNewIntent`（App 已在后台时节点再次拉起）。参数不合法静默跳过——
+     * 手动配对表单仍然可用，不能因为 extras 缺失阻断。
+     */
+    private fun handleLaunchPairingIntent(intent: Intent?) {
+        val url = intent?.getStringExtra(ServiceActions.EXTRA_DC_URL)?.trim().orEmpty()
+        val code = intent?.getStringExtra(ServiceActions.EXTRA_DC_CODE)
+            ?.uppercase()?.filter { it in 'A'..'Z' || it in '0'..'9' }
+            .orEmpty()
+        if (url.isEmpty() || code.length < 8) return
+        // 已配对且地址相同：不重复配对（避免每次点开 App 重复兑换一次性码）。
+        val existing = credentialStore.load()
+        if (existing != null && existing.serverUrl == url) return
+        android.util.Log.i("DC:Main", "auto-pair from launch intent url=$url codeLen=${code.length}")
+        ControlForegroundService.start(this)
+        val svc = Intent(this, ControlForegroundService::class.java).apply {
+            action = ServiceActions.ACTION_PAIR
+            putExtra(ServiceActions.EXTRA_URL, url)
+            putExtra(ServiceActions.EXTRA_CODE, code)
+        }
+        startService(svc)
+        Toast.makeText(this, "正在自动配对…", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchPairingIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         // Accessibility may have been toggled in system settings while we were paused.
         setupAccessibilityUi()
         renderLocalInfo()
         updateUiForCredentialState()
+        ControlForegroundService.start(this)
     }
 
     /**
@@ -323,6 +474,68 @@ class MainActivity : AppCompatActivity() {
                 connectionStatus.text = getString(R.string.status_disconnected)
                 disconnectBtn.text = getString(R.string.connect)
                 updateUiForCredentialState()
+            }
+        }
+    }
+
+    /**
+     * ADB 自连通道状态行（服务端「初始化/未就绪」的本机对应物）：
+     * 已连接显示通道（tcpip/mdns/last-port），未连接尾部附可点「去开启无线调试»」，
+     * 手动重连进行中显示「正在重连…」并置灰按钮。
+     */
+    private fun renderAdbChannelUi(ui: AdbUiState) {
+        val text: android.text.SpannableStringBuilder
+        when {
+            ui.attempting -> text = android.text.SpannableStringBuilder(
+                getString(R.string.adb_channel_connecting),
+            )
+            ui.connected -> text = android.text.SpannableStringBuilder(
+                ui.channel?.takeIf { it.isNotBlank() }
+                    ?.let { getString(R.string.adb_channel_connected, it) }
+                    ?: getString(R.string.adb_channel_connected_plain),
+            )
+            else -> {
+                // 未连接：正文 + 可点链接（跳无线调试页，ROM 没有则开发者选项）。
+                text = android.text.SpannableStringBuilder(getString(R.string.adb_channel_disconnected))
+                val start = text.length
+                text.append(getString(R.string.adb_open_settings_link))
+                text.setSpan(
+                    object : android.text.style.ClickableSpan() {
+                        override fun onClick(widget: View) = openWirelessDebuggingOrDevOptions()
+                    },
+                    start, text.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+        // 内容未变不重设：重复 setText 会打断用户正在按的链接点击。
+        if (text.toString() != lastAdbStatusText) {
+            lastAdbStatusText = text.toString()
+            adbChannelStatus.text = text
+            adbChannelStatus.movementMethod = android.text.method.LinkMovementMethod.getInstance()
+        }
+        adbChannelHint.text = getString(
+            if (ui.connected) R.string.adb_channel_hint_ok else R.string.adb_channel_hint_fix,
+        )
+        adbReconnectBtn.isEnabled = !ui.attempting
+        adbReconnectBtn.text = getString(
+            if (ui.attempting) R.string.adb_reconnecting else R.string.adb_reconnect,
+        )
+    }
+
+    /**
+     * 点「去开启无线调试»」：优先跳无线调试页；ROM 没有该页面就跳开发者选项总页
+     * （用户自己找「无线调试」开关）。
+     */
+    private fun openWirelessDebuggingOrDevOptions() {
+        val ok = runCatching {
+            startActivity(Intent("android.settings.WIRELESS_DEBUGGING_SETTINGS"))
+            true
+        }.getOrDefault(false)
+        if (!ok) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+            }.onFailure {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
             }
         }
     }
@@ -478,6 +691,28 @@ class MainActivity : AppCompatActivity() {
             batteryBtn.alpha = 1f
         }
     }
+
+    private fun renderKeepAwakeUi() {
+        when {
+            !keepAwakeManager.isEnabled() -> {
+                keepAwakeStatus.text = getString(R.string.keep_awake_off)
+                keepAwakeBtn.text = getString(R.string.keep_awake_enable_btn)
+            }
+            keepAwakeManager.isDimmed() -> {
+                keepAwakeStatus.text = getString(R.string.keep_awake_dimmed) + lockSuffix()
+                keepAwakeBtn.text = getString(R.string.keep_awake_disable_btn)
+            }
+            else -> {
+                keepAwakeStatus.text = getString(R.string.keep_awake_on) + lockSuffix()
+                keepAwakeBtn.text = getString(R.string.keep_awake_disable_btn)
+            }
+        }
+    }
+
+    /** 屏幕锁持有状态后缀：现场排障用（未持有 = ROM 清掉了，续期循环会自愈）。 */
+    private fun lockSuffix(): String =
+        if (keepAwakeManager.isScreenLockHeld()) getString(R.string.keep_awake_lock_held)
+        else getString(R.string.keep_awake_lock_missing)
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager

@@ -77,11 +77,27 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
         configureServiceInfo()
 
+        // 保持唤醒 overlay：连接即按 app 当前开关状态应用（无障碍服务重连/进程
+        // 重启后窗口会随服务重建而消失，这里补挂）。enabled 由 app 的 hook 决定，
+        // core 只管"连上了，app 你看着挂"。
+        keepAwakeOverlayHost?.invoke(this, true, false)
+
         Log.i(TAG, "Accessibility service connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+
+        // 保持唤醒的触摸信号（尽力而为通道）：TOUCH_INTERACTION_START 在开启触摸
+        // 浏览的 ROM 上派发；普通 ROM 上收不到——触摸恢复主要靠「回到控制 App」
+        // 兜底 + 远程命令/脚本活动（系统级路径，永远有效）。
+        if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) {
+            keepAwakeActivityListener?.invoke()
+        }
+
+        // 脚本运行时的事件出口：把结构性窗口事件压成值快照扇出给订阅者（主线程，
+        // 回调只允许入队）。零订阅时 publish 立即返回，对现有路径零开销。
+        AccessibilityEventTap.publish(event)
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
@@ -120,6 +136,12 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         scheduleCacheInvalidationIfNeeded(event.eventType, cacheInvalidationDebouncer)
     }
 
+    // onMotionEvent 已移除（0.3.18 回归）：motionEventSources=SOURCE_TOUCHSCREEN
+    // 会让系统把触摸事件**拦截投递**给服务而非观察（下层 App 收不到），真机实测
+    // 直接导致整机触摸失灵。触摸恢复信号退回 TYPE_TOUCH_INTERACTION_START
+    // （部分 ROM 有效）+ 回到控制 App 兜底 + 2s 快巡检观察窗口焦点变化，绝不
+    // 碰触摸传递链。
+
     override fun onInterrupt() {
         Log.w(TAG, "Accessibility service interrupted")
     }
@@ -141,6 +163,9 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         currentActivityName = null
         inputMethodInstance = null
         removeCommandIndicator()
+        // overlay 窗口必须先移除再置空 hook：窗口挂在 service context 上，service
+        // 销毁时留着会导致 WindowManager 泄漏（addView 后未 removeView）。
+        keepAwakeOverlayHost?.invoke(this, false, false)
         instance = null
 
         super.onDestroy()
@@ -195,6 +220,34 @@ class DeviceControlAccessibilityService : AccessibilityService() {
      * or null if unknown.
      */
     fun getCurrentPackageName(): String? = currentPackageName
+
+    /**
+     * Live foreground package: cached value first, then the active window's root
+     * node, then the focused/application window from [getWindows].
+     *
+     * Why the fallback matters: [currentPackageName] is only refreshed by
+     * TYPE_WINDOW_STATE_CHANGED. If the target app is *already* in front when a
+     * script starts (or the service was just rebound), no event fires and the
+     * cache stays null — scripts then think the app never came to the foreground
+     * and retry forever. The live fallbacks answer from the current window tree
+     * instead of waiting for an event.
+     */
+    fun getLiveForegroundPackage(): String? {
+        currentPackageName?.let { return it }
+        runCatching { rootInActiveWindow?.packageName?.toString() }
+            .getOrNull()?.takeIf { it.isNotBlank() }?.let { return it }
+        return try {
+            val focused = windows?.firstOrNull {
+                it.isFocused || it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+            }
+            focused?.root?.packageName?.toString()?.takeIf { it.isNotBlank() }
+        } catch (
+            @Suppress("TooGenericExceptionCaught") e: Exception,
+        ) {
+            Log.w(TAG, "live foreground probe failed: ${e.message}")
+            null
+        }
+    }
 
     /**
      * Returns the class name (activity name) of the currently focused window,
@@ -307,12 +360,15 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             serviceInfo?.apply {
                 eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                     AccessibilityEvent.TYPE_WINDOWS_CHANGED or
-                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                    AccessibilityEvent.TYPE_TOUCH_INTERACTION_START
                 feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
                 flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                     AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
                 notificationTimeout = NOTIFICATION_TIMEOUT_MS
+                // motionEventSources 已移除：注册 SOURCE_TOUCHSCREEN 会让系统拦截
+                // 触摸投递给服务（消费而非观察），真机导致整机触摸失灵。绝不注册。
             }
         if (serviceInfo == null) {
             Log.w(TAG, "serviceInfo is null, cannot configure accessibility service settings")
@@ -426,6 +482,24 @@ class DeviceControlAccessibilityService : AccessibilityService() {
          */
         @Volatile
         var nodeCacheProvider: (() -> AccessibilityNodeCache?)? = null
+
+        /**
+         * 保持唤醒 overlay 的接线钩子（app 层装配，静态同 [nodeCacheProvider]）：
+         * 服务连接时以 (service, true, false) 调用——app 决定是否挂 FLAG_KEEP_SCREEN_ON
+         * 窗口；销毁时以 (service, false, false) 调用移除。core 层不知道 app 的开关
+         * 状态，只提供窗口宿主生命周期。
+         */
+        @Volatile
+        var keepAwakeOverlayHost: ((service: AccessibilityService, connected: Boolean, dimmed: Boolean) -> Unit)? = null
+
+        /**
+         * 「屏幕有活动」信号（无障碍服务收到任何事件时触发，主线程高频路径，
+         * 实现必须零分配——只做计数）。app 层接 KeepAwakeManager.onAnyAccessibility
+         * Event：降亮期间屏幕上有任何动态（用户在别的 App 操作、动画、脚本注入）
+         * 都会在 ~2s 内恢复亮档。null = 未装配，零开销跳过。
+         */
+        @Volatile
+        var keepAwakeActivityListener: (() -> Unit)? = null
 
         /**
          * Singleton instance of the accessibility service.

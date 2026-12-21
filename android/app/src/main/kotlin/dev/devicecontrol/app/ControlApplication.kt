@@ -36,6 +36,24 @@ class ControlApplication : Application() {
         // The accessibility service reads this hook once when it connects. Set it
         // now so the cache is ready before any call can arrive.
         DeviceControlAccessibilityService.nodeCacheProvider = { coreGraph.nodeCache }
+        // 保持唤醒窗口宿主：无障碍服务连接时按 app 开关状态挂 FLAG_KEEP_SCREEN_ON
+        // 全屏透明 overlay（Android 13+ 后台 App 的睡眠锁会被系统忽略，防息屏靠
+        // 这个窗口）；服务销毁时移除。连接瞬间从 KeepAwakeManager 单例拉真实状态
+        // （开关/降亮档），服务重绑后窗口自动补挂。
+        DeviceControlAccessibilityService.keepAwakeOverlayHost = { service, connected, _ ->
+            val holder = dev.devicecontrol.app.ui.KeepAwakeOverlayHolder.get(this)
+            holder.onHostChanged(service, connected, false)
+            // 统一气泡同宿主生命周期：服务重绑后窗口随之失效，这里补挂/摘除。
+            // 脚本态（急停/运行中）由前台服务经 refreshControlBubble 推送——
+            // ScriptRuntimeManager 归服务所有，Application 层不碰。
+            val bubble = dev.devicecontrol.app.ui.ControlBubbleOverlayHolder.get(this)
+            bubble.onHostChanged(if (connected) service else null)
+            if (connected) {
+                val manager = dev.devicecontrol.app.storage.KeepAwakeManager.get(this)
+                holder.apply(manager.isEnabled(), manager.isDimmed())
+                bubble.refreshKeepAwake(manager.isEnabled(), manager.isDimmed())
+            }
+        }
         createNotificationChannel()
     }
 

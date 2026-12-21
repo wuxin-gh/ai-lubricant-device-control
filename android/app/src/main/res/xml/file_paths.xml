@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- FileProvider paths: the update checker downloads the new APK into
-     cacheDir/apk/ and shares it with the system installer via this grant. -->
+<!-- FileProvider paths: cached APKs handed to the system installer.
+     - update checker: cacheDir/apk/device-control-update.apk
+     - install_apk:    cacheDir/apk/install-<job_id>.apk
+     Both live under cache/apk/; the installer runs in another process and cannot
+     read our private files, so the grant must resolve to a declared root. -->
 <paths>
     <cache-path
         name="update_apk"

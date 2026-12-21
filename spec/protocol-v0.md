@@ -458,6 +458,89 @@ device's serial mutation lock. `open_url` is a **mutating** command — it bring
 another app forward — and MUST take that lock and obey the same background-start
 (BAL) constraints as `open_app` (§8 `open_app` note, Appendix A).
 
+### 8.9 App install/uninstall extensions (platform split)
+
+Two commands extend the vocabulary with app lifecycle management. The
+implementation is a PLATFORM SPLIT, not a shared channel:
+
+- **Android — on-device app**: `install_apk` runs entirely in the app.
+  Two paths, selected by `route`: the self-connect adb channel (the app pairs
+  ONCE with its own device's wireless debugging, Android 11+, and runs
+  `adb install -r` — the shell uid carries `INSTALL_PACKAGES`, so most ROMs show
+  no confirmation; MIUI/HyperOS still show a security-center prompt, which the
+  on-device accessibility confirmer handles), or the system installer
+  (FileProvider + ACTION_VIEW; the user — or the on-device accessibility
+  confirmer when `confirm=true` — clicks "Install"). `route=auto` (default) tries
+  adb first and falls back to the installer on adb failure. `install_status` is
+  the job query.
+- **iOS — host node job**: install/uninstall do NOT run in any on-device app.
+  The server dispatches an app job to the iPhone's **host node** over the
+  NodeConnect control plane (`NodeIosAppJob`, proto): download IPA (sha256
+  pinned) → optionally re-sign through the same signing pipeline WDA jobs use
+  (App Store Connect or supplied p12; `PRESIGNED` installs as-is) → install
+  over zipconduit. Uninstall is `installationproxy.Uninstall` by bundle id.
+  Progress/result ride the shared `NodeIosJobEvent`/`NodeIosJobResult` frames
+  keyed by `job_id`. Only hosts advertising the `ios_app_job` capability label
+  receive the frame (older nodes never see it, so nothing to retract).
+
+The commands below are the ANDROID (on-device) surface. iOS install/uninstall
+is node-side and never traverses the device-control WebSocket — a call routed
+to an iOS device answers `unsupported`, and the caller must address the
+platform through its node instead.
+
+**Declaration rule (Android)**: a device declares `shell`/`set_device_setting`/
+`grant_permission`/`push_file` ONLY while its adb channel is
+ready (paired and connected). `install_apk`/`install_status`/`uninstall_app` are
+exceptions — they are declared whenever the build implements them, because
+`install_apk` has a working degradation path and `uninstall_app` runs on-device
+(ACTION_DELETE), neither needing adb. A device whose channel drops
+mid-connection SHOULD emit `capabilities-changed` to retract the adb-only
+commands.
+
+| cmd | args | data (on ok) | notes |
+|---|---|---|---|
+| `install_apk` | `{ apk_url, sha256?, route?: "auto"\|"adb"\|"installer", confirm?: bool, fallback?, job_id? }` | `{ job_id, route: "adb"\|"installer", stage?, confirm?, user_confirmation_required?, message? }` | **Async, Android.** The ack is immediate; download/verify/install proceed in the background with `install_progress` events carrying the same `job_id` (`job_id` is server-generated when present — the device generates one when absent, e.g. a web-console direct call). `route` selects the path: `adb` = silent `adb install -r` only (failure → job fails, no fallback); `installer` = system installer only; `auto` (default) = adb when the channel is ready, falling back to the installer on adb failure. The ack's `route` is the device's *initial* plan; if adb fails under `auto`, a later `install_progress.route` flips to `installer`. `fallback` is accepted and ignored (legacy clients; routing is now internal). `confirm` (default true) arms the device-side accessibility confirmer for the installer path; it only clicks "Install"/"Done", never "Open". sha256 mismatch aborts before any install. iOS equivalent: server-side `NodeIosAppJob` (above), not this command. |
+| `install_status` | `{ job_id }` | `{ job_id, stage, progress, route, confirm?, package?, evidence?, reason?, error?, user_confirmation_required? }` | **Android.** The device is the source of truth for job state; the server may also mirror `install_progress` events, but queries go to the device. `stage` ∈ started/downloading/verifying/installing/awaiting_confirm/succeeded/failed. `succeeded` requires evidence: adb `Success`/exit 0, or the expected package's `PACKAGE_ADDED`/`PACKAGE_REPLACED`, or the installer success page's "Done" — stages `installing`/`awaiting_confirm` MUST NOT be reported as `succeeded` (honesty contract §8.0). On failure, `reason` ∈ needs_user_action / blocked_by_policy / installer_not_found / timeout / adb_failed / superseded. iOS job progress is mirrored by the HOST in the node inventory (`wda_progress`-style fields on the device row) and via `NodeIosJobEvent`, so there is no per-device query. |
+| `shell` | `{ command }` | `{ exit_code, output }` | **Whitelist, Android adb-only.** The first word of `command` must be one of `pm`, `settings`, `input`, `wm`, `svc`, `dumpsys`. Anything else → `permission_denied`. The server's MCP schema documents the whitelist; the device MUST re-check it (defense in depth against non-MCP callers). |
+| `set_device_setting` | `{ key, value }` | `{ applied: true }` | **Android adb-only.** Semantic wrapper over `settings put`. Known keys: `screen_off_timeout` (ms), `stay_on_while_plugged_in` (0/1), `screen_brightness` (0-255), `volume_music`/`volume_ring` (0-15), and `accessibility_service_enable` (`on`/`off`). The accessibility key is special: the value is only `on`/`off` and the service component is **always the device-control app's own** accessibility service — this command can never enable a third-party app's accessibility service. The write MERGES into the existing `enabled_accessibility_services` colon list (never overwrites other services) and read-back-verifies; a ROM that silently drops the write → `device_error` (not a false success). The device itself also uses the same merge logic to auto-restore accessibility after reboot (some Chinese ROMs, notably EMUI/HarmonyOS, clear the toggle on every boot). Unknown key or out-of-range value → `bad_args`. |
+| `grant_permission` | `{ package, permission }` | `{ granted: true }` | **Android adb-only.** `pm grant` — runtime permissions only; the device maps "not a changeable permission type" to `bad_args`. iOS has no per-permission grant (the user confirms at install/first-launch time). |
+| `uninstall_app` | `{ package }` | `{ uninstalled: false, pending_user_confirmation: true }` | **Android, on-device (not adb).** Opens the system uninstall confirmation (`ACTION_DELETE`, falling back to the app-details screen). The device cannot observe the user's final choice, so it returns `uninstalled: false` + `pending_user_confirmation: true`; callers confirm via `list_apps`. Missing package → `not_found` (no pointless dialog). iOS equivalent: node-side app job, action `UNINSTALL` (installationproxy), not this command. |
+| `push_file` | `{ url, remote_path }` | `{ pushed: true }` | **Android adb-only.** Downloads `url` and writes it to the absolute `remote_path` via the adb channel (base64-through-shell until the embedded client implements the sync protocol). `remote_path` must be absolute. No iOS equivalent in v0 (a host-side file push would need aafc/afc over go-ios; not built). |
+
+`install_status` is added to the **read-only** set (§5). All other §8.9
+commands take the serial mutation lock.
+
+The device emits an `install_progress` event (`data: { job_id, stage, progress,
+error?, route?, confirm?, package?, evidence?, reason? }`) on every stage change —
+ANDROID ONLY. Servers MUST ignore it
+if they do not track jobs (§9 unknown-kind rule); the web console and MCP
+adapter use it as a push-style progress mirror while the authoritative query
+remains `install_status`. iOS app-job progress arrives on the node control
+plane (`NodeIosJobEvent`), never as a device event.
+
+The app reports `adb_paired` / `adb_connected` in `device_info` (register) and
+via `device_status` events whenever the state changes — the web console's ADB
+badge renders from these fields.
+
+### 8.10 Screen recording (Android adb-only, 2026-11)
+
+Screen recording rides the adb channel (§8.9): the app shells out to
+`screenrecord`, which is a shell-uid capability — no MediaProjection consent
+dialog is involved (and none is possible: Android blocks accessibility-injected
+taps on that system dialog, so a non-privileged app cannot self-approve it;
+the adb path sidesteps the problem entirely).
+
+| cmd | args | data (on ok) | notes |
+|---|---|---|---|
+| `screen_record_start` | `{ max_seconds?, job_id? }` | `{ job_id, route: "adb_screenrecord", segment_seconds }` | **Async, Android adb-only.** The ack is immediate; the device runs `screenrecord --time-limit 180` per segment, pulls each finished mp4, uploads it to the server's record-upload endpoint, and appends the returned `attachment_id` to the job. Segments are ordered; there is no concatenation (no ffmpeg on device; server-side muxing is out of scope). Default `max_seconds` = 180; hard range 1-3600. Emits `screen_record_progress` events (`data: { job_id, stage, progress, segments, error? }`). |
+| `screen_record_stop` | `{ job_id }` | `{ job_id, stopped }` | **Android adb-only.** Kills the running `screenrecord` (it finalizes the current mp4); segments already uploaded stay. |
+| `screen_record_status` | `{ job_id }` | `{ job_id, stage, progress, segments, attachments: [{index, attachment_id, size_bytes}], error? }` | **Android adb-only, read-only (§5).** `stage` ∈ started/recording/stopping/pulling/uploading/completed/failed. The `attachment_id`s resolve to signed download URLs through the server's attachment API. |
+
+Declaration: all three commands are declared ONLY while the adb channel is
+ready, exactly like the other §8.9 commands. iOS never declares them (no adb
+channel; iOS live screen streaming is a node-plane feature, not a
+device-control command).
+
 ## 9. Events (device → server)
 
 v0 keeps `event` **minimal** but not empty: unsolicited push is limited to two
@@ -599,8 +682,8 @@ Legend: ✅ implemented · 🟡 possible with a user gesture per use ·
 | `mobile_press_button` (VOLUME/POWER/LOCK) | ❌ no key-injection permission | ❌ no WDA route | ❌ deliberately excluded from §8.6 |
 | `mobile_get_screen_size` / `mobile_get_orientation` | ✅ | ✅ (portrait hardcoded on the WDA path — see Appendix A.1) | ✅ `get_screen_state.screen` (§8) |
 | `mobile_set_orientation` | ❌ needs `WRITE_SETTINGS` | 🟡 WDA `POST /orientation` / DeviceKit `device.io.orientation.set` | ❌ not in v0; iOS could add later |
-| `mobile_install_app` | 🟡 `REQUEST_INSTALL_PACKAGES` + installer confirm dialog | 🟡 host-side `zipconduit` over USB (signed IPA) | ❌ not in v0 |
-| `mobile_uninstall_app` | 🟡 `ACTION_DELETE` confirm dialog | 🟡 `installationproxy.Uninstall` | ❌ not in v0 |
+| `mobile_install_app` | 🟢 adb `install -r` silent when channel ready (route=auto), else `REQUEST_INSTALL_PACKAGES` + installer dialog auto-confirmed on-device (§8.9) | ✅ host-node app job (`NodeIosAppJob`, zipconduit over USB, signed IPA) | 🟢 Android §8.9; iOS node-side (not a device command) |
+| `mobile_uninstall_app` | 🟡 `ACTION_DELETE` confirm dialog (§8.9) | ✅ host-node app job (`installationproxy.Uninstall`) | 🟡 Android §8.9; iOS node-side (not a device command) |
 | `mobile_terminate_app` | ❌ no `KILL_BACKGROUND_PROCESSES` real effect | 🟡 `/wda/apps/terminate` / `appservice.KillProcess` | ❌ not in v0 |
 | `mobile_set_location` | ❌ mock-location appop needs manual dev-options setup | 🟡 `simlocation.SetLocation` (USB lockdown) | ❌ not in v0 |
 | `mobile_clipboard` | 🟡 write only; read is blocked (Android 10+, a11y IME is not the default IME) | 🟡 `pasteboard` (iOS 17+ needs RSD tunnel) | ❌ not in v0 |

@@ -29,7 +29,17 @@
     <string name="connect" translatable="false">连接</string>
     <string name="disconnect" translatable="false">断开</string>
     <string name="unpair" translatable="false">解除配对</string>
+    <string name="unpair_confirm_title" translatable="false">解除配对？</string>
+    <string name="unpair_confirm_message" translatable="false">将停止本机脚本、清除配对凭据并断开与服务端的连接。重新使用需要重新扫码配对。</string>
+    <string name="unpair_confirm_ok" translatable="false">解除</string>
+    <string name="unpair_confirm_cancel" translatable="false">取消</string>
     <string name="server_url_hint" translatable="false">服务器地址（只填地址即可，如 http://192.168.1.10:8001，无需填路径）</string>
+    <string name="pair_scan_btn" translatable="false">扫码配对</string>
+    <string name="pair_scan_hint" translatable="false">扫描网页端生成的设备配对二维码：服务器地址和配对码会自动填入下方输入框（可修改），核对后再点配对。</string>
+    <string name="pair_scan_prompt" translatable="false">扫描设备配对二维码</string>
+    <string name="pair_scan_invalid" translatable="false">二维码无效：不是设备配对码</string>
+    <string name="pair_scan_filled" translatable="false">已填入地址和配对码，核对无误后点「配对并连接」</string>
+    <string name="pair_scan_unavailable" translatable="false">无法打开扫码界面（设备可能没有可用摄像头）</string>
     <string name="local_info_label" translatable="false">本机信息</string>
     <string name="pairing_code_label" translatable="false">配对码</string>
     <string name="accessibility_disabled" translatable="false">无障碍服务未启用</string>
@@ -40,6 +50,15 @@
     <string name="battery_status_not_whitelisted" translatable="false">未加入电池优化白名单，锁屏后容易被系统清理导致掉线</string>
     <string name="battery_optimize_btn" translatable="false">申请加入电池优化白名单</string>
     <string name="oem_background_btn" translatable="false">厂商后台设置（自启动/省电）</string>
+    <string name="keep_awake_on" translatable="false">保持唤醒已开启：屏幕不会自动休眠；空闲约 3 分钟后自动调暗，有操作立即恢复亮度</string>
+    <string name="keep_awake_dimmed" translatable="false">保持唤醒（空闲降亮中）：屏幕常亮但已调暗，有操作立即恢复亮度</string>
+    <string name="keep_awake_lock_held" translatable="false">（屏幕锁：持有）</string>
+    <string name="keep_awake_lock_missing" translatable="false">（屏幕锁：未持有，稍后自动重建）</string>
+    <string name="keep_awake_off" translatable="false">保持唤醒未开启：设备会按系统设置自动息屏，息屏后远程控制会失效</string>
+    <string name="keep_awake_enable_btn" translatable="false">开启保持唤醒（屏幕不休眠）</string>
+    <string name="keep_awake_disable_btn" translatable="false">关闭保持唤醒</string>
+    <string name="keep_awake_on_toast" translatable="false">保持唤醒已开启，屏幕不会自动休眠</string>
+    <string name="keep_awake_off_toast" translatable="false">保持唤醒已关闭</string>
     <string name="device_id_label" translatable="false">设备 ID：</string>
     <string name="no_credential" translatable="false">尚未配对，请填写地址和配对码</string>
     <string name="check_update" translatable="false">检查更新</string>
@@ -51,4 +70,17 @@
     <string name="update_confirm_install" translatable="false">新版本 %1$s 已下载，点击安装</string>
     <string name="update_check_failed" translatable="false">检查更新失败：%1$s</string>
     <string name="update_check_no_server" translatable="false">尚未配对，请先填写服务器地址完成配对</string>
+
+    <!-- ADB 自连通道（App 本机状态行 + 重连）。服务端网页的「初始化/未就绪」
+         判据就是这条通道；这里给手机侧同等可见性 + 手动重连入口。 -->
+    <string name="adb_channel_connected" translatable="false">ADB 通道：已连接（%1$s）</string>
+    <string name="adb_channel_connected_plain" translatable="false">ADB 通道：已连接</string>
+    <string name="adb_channel_disconnected" translatable="false">ADB 通道：未连接（tcpip / 无线调试均未就绪），静默安装、录屏、shell 命令不可用</string>
+    <string name="adb_channel_connecting" translatable="false">ADB 通道：正在重连…</string>
+    <string name="adb_channel_hint_ok" translatable="false">通道正常。掉线会自动重连（约 20 秒一轮），无需手动干预。</string>
+    <string name="adb_channel_hint_fix" translatable="false">先确认开发者选项里「无线调试」已打开（或节点 USB 侧已执行 adb tcpip 5555），再点下方按钮重连；长连不上就重启一次手机后重试。</string>
+    <string name="adb_open_settings_link" translatable="false">　去开启无线调试»</string>
+    <string name="adb_reconnect" translatable="false">重连 ADB 通道</string>
+    <string name="adb_reconnecting" translatable="false">正在重连…</string>
+    <string name="adb_reconnect_toast" translatable="false">正在重连 ADB 通道…</string>
 </resources>

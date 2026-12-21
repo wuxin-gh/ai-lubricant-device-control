@@ -15,8 +15,8 @@ android {
         // floor without a manifest-merger failure, and cannot sit below it either.
         minSdk = 31
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.1.8"
+        versionCode = 49
+        versionName = "0.3.28"
     }
 
     buildFeatures {
@@ -30,6 +30,18 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+
+    packaging {
+        // adb 自连通道（spec §8.9）：jniLibs 里的 libadb.so + termux 依赖库是给
+        // ProcessBuilder exec 的，不是给 System.loadLibrary 的。targetSdk 34 下
+        // filesDir 禁止 exec（SELinux execute_no_trans），唯一可执行目录是系统
+        // 解压出来的 nativeLibraryDir——useLegacyPackaging=true 强制安装时解压
+        // 到磁盘（默认 extractNativeLibs=false 会留在 APK 里，nativeLibraryDir
+        // 为空，exec 直接 ENOENT）。
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 
     // 发布签名：device-control/deploy/keystore.properties（gitignored），与 mobile
@@ -69,8 +81,12 @@ dependencies {
     implementation(libs.androidx.activity.ktx)
     implementation(libs.material)
     implementation(libs.okhttp)
+    implementation(libs.rhino)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    // 扫码配对（MainActivity 的「扫码」入口）：CaptureActivity + zxing core 解码，
+    // 无需 GMS。ScanContract 依赖 androidx.activity（本模块已直依赖）。
+    implementation(libs.zxing.android.embedded)
 
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter.api)

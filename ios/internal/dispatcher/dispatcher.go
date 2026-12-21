@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -138,8 +139,13 @@ func mapError(requestID string, err error, cctx context.Context) wire.CallRespon
 	// (which backend cannot do what, which id is stale), and scrubbing them
 	// turned "DeviceKit has no set-value rpc" into an anonymous "command
 	// failed on device" — useless to the caller.
+	//
+	// But a bare "command failed on device" is ALSO useless when the error WAS
+	// genuinely internal: keep a one-line classified hint (the first 200 chars)
+	// so a broken backend surfaces its actual failure instead of an opaque wall.
+	// Full payloads still never travel.
 	if code == errcode.DeviceError {
-		msg = "command failed on device"
+		msg = "command failed on device: " + firstLine(err.Error(), 200)
 	}
 	_ = cctx
 	return wire.CallResponse{
@@ -152,6 +158,19 @@ func mapError(requestID string, err error, cctx context.Context) wire.CallRespon
 			Retryable: isRetryable(code),
 		},
 	}
+}
+
+// firstLine trims s to its first line and caps it at max runes — a compact
+// diagnostic hint for a scrubbed internal error.
+func firstLine(s string, max int) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	r := []rune(s)
+	if len(r) > max {
+		return string(r[:max]) + "…"
+	}
+	return s
 }
 
 // isRetryable returns the §12 retryable flag for a code: a transient failure

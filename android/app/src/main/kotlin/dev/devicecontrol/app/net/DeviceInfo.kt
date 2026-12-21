@@ -50,8 +50,15 @@ object DeviceInfo {
 
     /**
      * 完整设备信息快照。[lastError] 非空时附上（服务端显示「上次错误」，便于排障）。
+     * [adbState] 是自连 adb 通道状态：服务端网页的「初始化」判据——App 直连设备
+     * 必须 adb（tcpip 5555 主路径或无线调试）就绪才算 control_ready，缺了上报
+     * 服务端只能当「未初始化」。
      */
-    fun build(context: Context, lastError: String?): JsonObject = buildJsonObject {
+    fun build(
+        context: Context,
+        lastError: String?,
+        adbState: dev.devicecontrol.app.adb.AdbController.State? = null,
+    ): JsonObject = buildJsonObject {
         put("app_version", appVersion(context))
         put("app_version_code", runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
@@ -62,6 +69,16 @@ object DeviceInfo {
         put("manufacturer", Build.MANUFACTURER ?: "")
         put("brand", Build.BRAND ?: "")
         put("accessibility_enabled", accessibilityEnabled(context))
+        // 自连 adb 通道：false = 通道没起来（tcpip 未开/无线调试没配），服务端
+        // 据此把设备标成「未初始化」；channel 告诉网页走的是哪条路。
+        put("adb_connected", adbState?.connected ?: false)
+        if (!adbState?.channel.isNullOrEmpty()) {
+            put("adb_channel", adbState!!.channel)
+        }
+        // 稳定设备序列号：卸载重装/清数据都不变。iOS 用 udid，Android 用
+        // Build.getSerial()（需权限，拿不到时退 ANDROID_ID——仍满足卸载重装不变）。
+        // 服务端配对/接回按它匹配旧设备行（免重配资源身份，脚本部署/绑定保留）。
+        put("serial_number", serialNumber(context))
         val ips = lanIps()
         if (ips.isNotEmpty()) {
             put("lan_ips", buildJsonArray { ips.forEach { add(it) } })
@@ -71,9 +88,36 @@ object DeviceInfo {
         }
     }
 
+    /** 设备序列号：Build.getSerial() 优先（需 READ_PHONE_STATE，多数 ROM 默认拒绝
+     *  → 返回 "unknown"/空），退 ANDROID_ID（Android 8+ 按 设备+签名+用户 生成，
+     *  卸载重装不变，够当接回指纹）。两者都拿不到返回空串。 */
+    fun serialNumber(context: Context): String {
+        runCatching {
+            val s = android.os.Build.getSerial()
+            if (!s.isNullOrBlank() && !s.equals("unknown", ignoreCase = true)) return s
+        }
+        return androidId(context)  // serial_number 的兜底源
+    }
+
+    /** Settings.Secure.ANDROID_ID；拿不到返回空串（服务端按空值跳过接回逻辑）。 */
+    fun androidId(context: Context): String = runCatching {
+        android.provider.Settings.Secure.getString(
+            context.contentResolver,
+            android.provider.Settings.Secure.ANDROID_ID,
+        ) ?: ""
+    }.getOrDefault("")
+
     /** 仅无障碍开关——心跳里探测到变化时单独发 device_status 事件。 */
     fun accessibilityStatus(context: Context): JsonObject = buildJsonObject {
         put("accessibility_enabled", accessibilityEnabled(context))
+    }
+
+    /** 仅 adb 通道状态——自愈循环探测到翻转时单独发 device_status 事件。 */
+    fun adbStatus(state: dev.devicecontrol.app.adb.AdbController.State): JsonObject = buildJsonObject {
+        put("adb_connected", state.connected)
+        if (!state.channel.isNullOrEmpty()) {
+            put("adb_channel", state.channel)
+        }
     }
 
     /**

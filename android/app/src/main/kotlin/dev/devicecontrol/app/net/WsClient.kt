@@ -82,6 +82,12 @@ class WsClient(
     /** 无障碍开关探测器：心跳里轮询，变化时上报 device_status 事件。 */
     var accessibilityStateProvider: (() -> Boolean?)? = null
 
+    /**
+     * 能力集提供者：register 与 capabilities-changed 事件的命令表来源。缺省按
+     * 平台口径（forApiLevel）。安装/卸载命令恒声明。
+     */
+    var capabilitiesProvider: (() -> List<String>)? = null
+
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Idle)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
 
@@ -182,24 +188,30 @@ class WsClient(
             // IME does not exist, so type_text is not declared and the server won't route it.
             // device_info 是给服务端网页展示的上报块（版本/系统/机型/无障碍/上次错误），
             // 每次连接现造——reconnect 即刷新，服务端无需额外推送通道。
+            val caps = capabilitiesProvider?.invoke() ?: Capabilities.forApiLevel(Build.VERSION.SDK_INT)
             session.outbound(RegisterFrame(
                 protocolVersion = PROTOCOL_VERSION,
                 deviceId = credential.deviceId,
                 auth = Auth(scheme = "token", token = credential.token),
-                capabilities = Capabilities.forApiLevel(Build.VERSION.SDK_INT),
+                capabilities = caps,
                 deviceInfo = deviceInfoProvider?.invoke(lastError),
             ))
 
             // Wait for registered (or a close) with a 10s budget — matches the server's
             // 4008 register-timeout so we don't hang forever if the server is silent.
-            val registered = when (val first = session.waitForRegisteredOrClose(REGISTER_TIMEOUT_MS)) {
+            val first = session.waitForRegisteredOrClose(REGISTER_TIMEOUT_MS)
+            val registered = when (first) {
                 is RegisteredResult.Registered -> first.frame
                 RegisteredResult.Closed -> {
                     android.util.Log.w("DC:WsClient", "register wait: closed before registered, closeCode=${session.closeCode}")
-                    return finishRunOnce(session.closeCode)
+                    return finishRunOnce(session.closeCode, failureDetail = session.failureDetail)
                 }
                 RegisteredResult.Timeout -> {
                     android.util.Log.w("DC:WsClient", "register wait: TIMEOUT ${REGISTER_TIMEOUT_MS}ms (server silent after dial)")
+                    // 早退前必须关掉这条 socket：只 cancel scope 不会断 TCP，旧连接会
+                    // 一直挂着等服务端 4008/4010 兜底，下一轮又开新连接 → 服务端看到
+                    // 同设备重复 register。close 后 onFailure/onClosed 自然收尾。
+                    session.ws?.close(1000, null)
                     return finishRunOnce(-1, "注册超时")
                 }
             }
@@ -207,8 +219,7 @@ class WsClient(
             _state.value = ConnectionState.Connected(credential.deviceId)
 
             // Heartbeat loop: every heartbeat_interval_s, no ack (§10). 顺带探测无障碍
-            // 开关，变化即上报 device_status 事件——服务端网页实时显示开关状态，
-            // 不用等下次重连的 register。
+            // 开关变化即上报 device_status 事件——服务端网页实时显示，不用等下次重连的 register。
             val heartbeatJob = session.scope.launch {
                 val intervalMs = registered.heartbeatIntervalS.coerceAtLeast(1) * 1000L
                 var seq = 0L
@@ -254,7 +265,7 @@ class WsClient(
             }
 
             heartbeatJob.cancel()
-            return finishRunOnce(session.closeCode)
+            return finishRunOnce(session.closeCode, failureDetail = session.failureDetail)
         } finally {
             // 无论从哪条路径离开（正常断开 / Timeout 早退 / 注册前关闭）：都掐掉
             // 会话 scope、收尾 socket。心跳与命令处理协程都挂在 session.scope 上，
@@ -267,10 +278,15 @@ class WsClient(
 
     /**
      * 记录人话断开原因（随下一次 register 的 device_info.last_error 上报服务端网页）
-     * 并归类本次 close。[reason] 供调用方给出比 close code 更准确的说法。
+     * 并归类本次 close。[reason] 供调用方给出比 close code 更准确的说法；
+     * [failureDetail] 是 onFailure 的异常分类（closeCode=-1 时最准）。
      */
-    private fun finishRunOnce(code: Int, reason: String? = null): ConnectionOutcome {
-        lastError = reason ?: when (code) {
+    private fun finishRunOnce(
+        code: Int,
+        reason: String? = null,
+        failureDetail: String? = null,
+    ): ConnectionOutcome {
+        lastError = reason ?: failureDetail ?: when (code) {
             4002 -> "发送帧过大被拒"
             4007 -> "同设备重复连接被服务端替换"
             4008 -> "注册超时"
@@ -280,6 +296,26 @@ class WsClient(
             else -> "连接断开（code=$code）"
         }
         return classifyClose(code)
+    }
+
+    /**
+     * 会话外发一条 event 帧（install_progress 等异步上报用）。
+     * 未连接时静默丢弃：进度事件的消费者是轮询者（install_status），
+     * 丢一帧不破坏正确性；连上后下一跳事件会补上最新态。
+     */
+    fun emitEvent(kind: String, data: kotlinx.serialization.json.JsonObject): Boolean {
+        val session = activeSession ?: return false
+        return session.outbound(EventFrame(kind = kind, data = data))
+    }
+
+    /**
+     * capabilities-changed：能力集变化时主动上报（spec §9；caps 在事件帧顶层，
+     * sse_gateway 直接读 frame["capabilities"]，不进 data）。adb 通道就绪后
+     * adb 独占命令出现的通知走这里。
+     */
+    fun emitCapabilitiesChanged(caps: List<String>): Boolean {
+        val session = activeSession ?: return false
+        return session.outbound(EventFrame(kind = "capabilities-changed", capabilities = caps))
     }
 
     /** Maps a WS close code to a [ConnectionOutcome] per §13. */
@@ -332,6 +368,22 @@ class WsClient(
         val session = activeSession
         session?.ws?.close(1000, null)
         session?.scope?.cancel()
+    }
+
+    /**
+     * 网络切换（WiFi↔蜂窝）后的主动重拨：旧 socket 绑在已消失的网络接口上，
+     * 多半已经死了但 OkHttp 要等 pingInterval/TCP 超时才察觉。这里直接 close
+     * 当前连接 → connectLoop 按既有退避立刻重连（存活 >30s 时 attempt=0，
+     * 退避是 0–1s，恢复几乎无感）。
+     *
+     * 只在已连接时动手：Connecting 中的拨号交给 OkHttp 自己失败。
+     */
+    fun forceReconnect() {
+        val session = activeSession ?: return
+        if (_state.value !is ConnectionState.Connected) return
+        android.util.Log.i("DC:WsClient", "forceReconnect: network changed, closing socket")
+        lastError = "网络已切换，重连中"
+        session.ws?.close(1000, "network changed")
     }
 
     private enum class ConnectionOutcome {

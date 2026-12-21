@@ -104,7 +104,7 @@ func cmdPair(args []string) {
 func cmdRun(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	state := stateFlag(fs)
-	transport := fs.String("transport", "usb", "usb|network")
+	transport := fs.String("transport", "usb", "usb|network|simulator")
 	udid := fs.String("udid", "", "device UDID (default: first available)")
 	wdaBundle := fs.String("wda-bundle", "", "WebDriverAgentRunner bundle id")
 	xctest := fs.String("xctest", "WebDriverAgentRunner.xctest", "xctest config name")
@@ -120,8 +120,9 @@ func cmdRun(args []string) {
 		log.Fatal("no credential; run 'device-control-ios pair' first")
 	}
 
-	// Connect to the iPhone and launch WDA.
-	link := devicelink.New(devicelink.Options{
+	// Connect to the iPhone (transport=simulator drives a CoreSimulator device
+	// via simctl instead — no runner, no port forward).
+	link := devicelink.NewLink(devicelink.Options{
 		UDID:         *udid,
 		Transport:    *transport,
 		WDABundleID:  *wdaBundle,

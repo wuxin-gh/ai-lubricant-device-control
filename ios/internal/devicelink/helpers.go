@@ -232,12 +232,16 @@ func dkNumStr(s string) int {
 	return 0
 }
 
-// decodeBase64PNG decodes a WDA screenshot reply (a base64 string in
-// {"value":"<b64>"}). The HTTP layer already unwrapped value; here it is a
-// raw base64 string.
+// decodeBase64PNG decodes a screenshot reply. Two payload shapes exist in the
+// wild: a bare base64 string (WDA) and a data URL ("data:image/png;base64,...",
+// the DeviceKit runner's device.screenshot reply). Strip the data-URL prefix
+// before decoding; a bare base64 passes through untouched.
 func decodeBase64PNG(b64 string) ([]byte, error) {
 	if b64 == "" {
 		return nil, errors.New("empty screenshot")
+	}
+	if i := strings.Index(b64, "base64,"); i >= 0 {
+		b64 = b64[i+len("base64,"):]
 	}
 	return base64.StdEncoding.DecodeString(b64)
 }

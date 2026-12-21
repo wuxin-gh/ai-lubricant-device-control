@@ -199,7 +199,7 @@ func TestDeviceKitHomeAndLaunch(t *testing.T) {
 func TestDeviceKitScreenshot(t *testing.T) {
 	f := newFakeDeviceKit(t)
 	c := f.client()
-	f.results[dkScreenshot] = "aGVsbG8=" // base64("hello")
+	f.results[dkScreenshot] = map[string]any{"format": "png", "data": "aGVsbG8="} // object envelope, bare base64 data
 
 	png, err := c.Screenshot(context.Background())
 	if err != nil {
@@ -348,4 +348,53 @@ func TestDeviceKitSessionlessLifecycle(t *testing.T) {
 		t.Fatal("DeviceKit is sessionless; Session must be empty")
 	}
 	c.Close(context.Background())
+}
+
+// TestDeviceKitScreenshotSendsFormatAndDecodesDataURL pins the two wire-shape
+// fixes from 2026-11-19: device.screenshot requires params {"format":"png"}
+// (empty params is rejected by the runner) and replies with a data URL rather
+// than bare base64.
+func TestDeviceKitScreenshotSendsFormatAndDecodesDataURL(t *testing.T) {
+	f := newFakeDeviceKit(t)
+	c := f.client()
+	f.results[dkScreenshot] = map[string]any{"format": "png", "data": "data:image/png;base64,aGVsbG8="} // object envelope wrapping base64("hello")
+
+	png, err := c.Screenshot(context.Background())
+	if err != nil {
+		t.Fatalf("Screenshot: %v", err)
+	}
+	if string(png) != "hello" {
+		t.Fatalf("screenshot bytes: %q", png)
+	}
+	req := f.lastReq(dkScreenshot)
+	if req == nil {
+		t.Fatal("no screenshot request recorded")
+	}
+	params := req.Params
+	if params["format"] != "png" {
+		t.Fatalf("screenshot params must carry format=png, got %v", params)
+	}
+}
+
+// TestDeviceKitScreenInfoNestedScreenSize covers the real runner's device.info
+// shape: {"scale":3,"screenSize":{"width":390,"height":844}} — points nested
+// under screenSize, scaled to physical pixels. The flat width/height shape
+// stays supported for older builds.
+func TestDeviceKitScreenInfoNestedScreenSize(t *testing.T) {
+	f := newFakeDeviceKit(t)
+	c := f.client()
+	f.results[dkInfo] = map[string]any{
+		"scale":      3,
+		"screenSize": map[string]any{"width": 390, "height": 844},
+	}
+	info, scale, err := c.ScreenInfo(context.Background())
+	if err != nil {
+		t.Fatalf("ScreenInfo: %v", err)
+	}
+	if scale != 3 {
+		t.Fatalf("scale = %d, want 3", scale)
+	}
+	if info.Width != 1170 || info.Height != 2532 {
+		t.Fatalf("info = %+v, want 1170x2532 physical pixels", info)
+	}
 }

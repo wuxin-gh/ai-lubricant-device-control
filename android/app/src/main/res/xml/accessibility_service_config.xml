@@ -3,9 +3,11 @@
      DeviceControlAccessibilityService actually uses: gestures (tap/swipe),
      window content retrieval (tree parsing), and screenshot capture.
      canTakeScreenshot is required by the screenshot path — without it the
-     capture API returns null. -->
+     capture API returns null. typeTouchInteractionStart delivers
+     TYPE_TOUCH_INTERACTION_START for ANY finger-down (API 18+, independent of
+     touch exploration) — the keep-awake idle-dim wake signal. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeTouchInteractionStart"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagInputMethodEditor|flagIncludeNotImportantViews"
     android:canPerformGestures="true"

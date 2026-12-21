@@ -72,6 +72,15 @@ interface ActionExecutor {
         windows: List<WindowData>,
     ): Result<Unit>
 
+    /**
+     * Pastes clipboard content into the editable node identified by [nodeId]
+     * (ACTION_PASTE). Fails if the node is not editable or the action returns false.
+     */
+    suspend fun pasteOnNode(
+        nodeId: String,
+        windows: List<WindowData>,
+    ): Result<Unit>
+
     suspend fun scrollNode(
         nodeId: String,
         direction: ScrollDirection,

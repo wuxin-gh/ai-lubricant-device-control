@@ -12,6 +12,15 @@ appcompat = "1.7.0"
 material = "1.12.0"
 activity = "1.9.3"
 okhttp = "4.12.0"
+# 扫码配对：zxing-android-embedded 只带 zxing core（纯 Java 解码）+ 一个 CaptureActivity，
+# 不依赖 Google Play 服务/ML Kit（国内设备无 GMS 也能用），比 CameraX+自研解码轻。
+# 4.3.0 是 4.x 线最后一个版本（2022），Manifest 自带 CAMERA 权限与 CaptureActivity 声明。
+zxing-embedded = "4.3.0"
+# 无障碍脚本运行时的 JS 引擎。Rhino 1.7.15.1 是 1.7 线最后一个版本：纯 Java
+# （JVM 单测可直接跑脚本语义）、解释模式 + 指令观察器可在 Android 上强杀死循环。
+# 不选 app.cash.quickjs:quickjs-android（0.9.2，2021 归档）：其 API 没有中断钩子/
+# 内存上限，evaluate 不可中断，满足不了 timeout_ms 强杀与假死看门狗。
+rhino = "1.7.15.1"
 # The vendored ARC-MCP tests are JUnit 5 + mockk; these track that source so the
 # tests can come across unmodified.
 junit5 = "5.13.4"
@@ -34,6 +43,8 @@ androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version
 androidx-activity-ktx = { group = "androidx.activity", name = "activity-ktx", version.ref = "activity" }
 material = { group = "com.google.android.material", name = "material", version.ref = "material" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+rhino = { group = "org.mozilla", name = "rhino", version.ref = "rhino" }
+zxing-android-embedded = { group = "com.journeyapps", name = "zxing-android-embedded", version.ref = "zxing-embedded" }
 
 junit-bom = { group = "org.junit", name = "junit-bom", version.ref = "junit5" }
 junit-jupiter-api = { group = "org.junit.jupiter", name = "junit-jupiter-api" }

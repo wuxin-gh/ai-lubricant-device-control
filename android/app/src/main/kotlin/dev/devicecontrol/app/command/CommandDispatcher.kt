@@ -38,6 +38,17 @@ import kotlinx.coroutines.withTimeout
 class CommandDispatcher(
     private val handlers: Map<String, suspend (kotlinx.serialization.json.JsonObject) -> kotlinx.serialization.json.JsonElement>,
     private val indicator: CommandIndicator = CommandIndicator.NONE,
+    /**
+     * 设备侧急停门控：返回 true 的命令直接拒（不执行 handler）。默认全放行；
+     * 服务装配时接本地急停闸门，让「停止控制」对远程操作同样生效。
+     */
+    private val isCommandBlocked: (String) -> Boolean = { false },
+    /**
+     * 每命令活动回调（accepted 的 call 一律触发，含被急停拒的——「有人在操作」
+     * 本身就是活动）。服务装配时接保持唤醒管理器的 noteActivity，让空闲降亮
+     * 立即恢复正常亮度。默认 no-op（测试无需关心）。
+     */
+    private val onCommandActivity: () -> Unit = {},
 ) {
     private val seenRequestIds = HashSet<String>()
     private var inFlight = 0
@@ -74,10 +85,19 @@ class CommandDispatcher(
             }
             inFlight++
         }
+        // 活动信号在计数成功后发：空转/被限流不算操作。
+        runCatching { onCommandActivity() }
 
         return try {
             val handler = handlers[call.cmd]
-            if (handler == null) {
+            if (isCommandBlocked(call.cmd)) {
+                // 本地急停优先于一切远程操作：明确可读的原因 + 不可重试。
+                errorResponse(
+                    call.requestId,
+                    ErrorCode.NOT_READY,
+                    "local emergency stop is active on the device; resume it on the phone first (read-only and script_stop remain available)",
+                )
+            } else if (handler == null) {
                 // The server gates against capabilities at dispatch time (hub.Supports),
                 // so an unknown cmd here means capability drift or a server bug.
                 errorResponse(call.requestId, ErrorCode.UNSUPPORTED, "unknown command: ${call.cmd}")

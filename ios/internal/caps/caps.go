@@ -42,6 +42,9 @@ var All = []string{
 // platform-version gating on iOS (unlike Android's API-level IME gate), so
 // this is the full list. The function exists for symmetry with the Android
 // capability API and as the single place to add future gating.
+//
+// 录屏三件（screen_record_*）与 adb 独占命令**不声明**：iOS 无 adb 通道，
+// 协议词汇认识它们但只有 Android 实现并声明（under-declaring is safe）。
 func ForDevice() []string {
 	out := make([]string, len(All))
 	copy(out, All)
